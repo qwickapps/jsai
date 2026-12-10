@@ -420,3 +420,118 @@ test('pipeline failure surfaces mapped ONNX error in chain-exhausted message', {
     globalThis.__fakeGen = { mode: 'normal' }
   }
 })
+
+// ---------------------------------------------------------------------------
+// UNIT 1 (PLAN-33): chatWithFallback fallbackFn parameter. Four tests:
+//   1. primary succeeds -> fallbackFn not called
+//   2. all backends fail -> fallbackFn called, return value returned as-is
+//   3. Ollama fallback succeeds -> fallbackFn not called
+//   4. all backends fail + fallbackFn throws -> fallbackFn error propagates
+// ---------------------------------------------------------------------------
+
+test('chatWithFallback does not call fallbackFn when primary tier succeeds', async () => {
+  const b = await freshBackend()
+  configureFresh(b)
+  globalThis.__fakeGen = { mode: 'normal' }
+  let called = false
+  const result = await b.chatWithFallback('webgpu', { messages: [{ role: 'user', content: 'hi' }], timeoutMs: 1000, stallTimeoutMs: 1000 }, (args) => {
+    called = true
+    return { content: 'fallback reply' }
+  })
+  assert.equal(result.content, 'hello world')
+  assert.equal(called, false, 'fallbackFn should not be called when primary succeeds')
+})
+
+test('chatWithFallback calls fallbackFn when all backends fail', { timeout: 5000 }, async () => {
+  const b = await freshBackend()
+  configureFresh(b)
+  globalThis.__fakeGen = { mode: 'normal', failingModels: ['onnx-community/SmolLM2-135M-Instruct-ONNX'] }
+  const origFetch = globalThis.fetch
+  const origSettings = globalThis.localStorage
+  try {
+    // No saved settings -> BYOK branch skipped (no apiKey)
+    globalThis.localStorage = { getItem: () => null, setItem: () => {}, removeItem: () => {} }
+    // /api/tags rejects (Ollama unreachable), other URLs 404 (BYOK fails)
+    globalThis.fetch = (url, init) => {
+      if (url.includes('/api/tags')) return Promise.reject(new TypeError('Failed to fetch'))
+      return Promise.resolve({ ok: false, status: 404, text: () => Promise.resolve('') })
+    }
+    const result = await b.chatWithFallback('webgpu', { messages: [{ role: 'user', content: 'hi' }] }, (args) => ({
+      content: 'fallback reply',
+      _fallbackFrom: 'fallbackFn',
+    }))
+    assert.equal(result.content, 'fallback reply')
+    assert.equal(result._fallbackFrom, 'fallbackFn')
+  } finally {
+    globalThis.__fakeGen = { mode: 'normal' }
+    globalThis.fetch = origFetch
+    globalThis.localStorage = origSettings
+  }
+})
+
+test('chatWithFallback does not call fallbackFn when Ollama fallback succeeds', { timeout: 5000 }, async () => {
+  const b = await freshBackend()
+  configureFresh(b)
+  globalThis.__fakeGen = { mode: 'normal', failingModels: ['onnx-community/SmolLM2-135M-Instruct-ONNX'] }
+  const origFetch = globalThis.fetch
+  const origSettings = globalThis.localStorage
+  try {
+    // No saved settings -> BYOK skipped; but Ollama detection succeeds
+    globalThis.localStorage = { getItem: () => null, setItem: () => {}, removeItem: () => {} }
+    globalThis.fetch = (url, init) => {
+      if (url.includes('/api/tags')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: () => Promise.resolve({ models: [{ name: 'llama3' }] }),
+          text: () => Promise.resolve(''),
+        })
+      }
+      if (url.includes('/api/chat')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: () => Promise.resolve({ message: { content: 'ollama reply' } }),
+          text: () => Promise.resolve(''),
+        })
+      }
+      return Promise.resolve({ ok: false, status: 404, text: () => Promise.resolve('') })
+    }
+    let called = false
+    const result = await b.chatWithFallback('webgpu', { messages: [{ role: 'user', content: 'hi' }], model: 'llama3' }, (args) => {
+      called = true
+      return { content: 'should not reach' }
+    })
+    assert.equal(result.content, 'ollama reply')
+    assert.equal(called, false, 'fallbackFn should not be called when Ollama fallback succeeds')
+  } finally {
+    globalThis.__fakeGen = { mode: 'normal' }
+    globalThis.fetch = origFetch
+    globalThis.localStorage = origSettings
+  }
+})
+
+test('chatWithFallback propagates error when fallbackFn throws', { timeout: 5000 }, async () => {
+  const b = await freshBackend()
+  configureFresh(b)
+  globalThis.__fakeGen = { mode: 'normal', failingModels: ['onnx-community/SmolLM2-135M-Instruct-ONNX'] }
+  const origFetch = globalThis.fetch
+  const origSettings = globalThis.localStorage
+  try {
+    globalThis.localStorage = { getItem: () => null, setItem: () => {}, removeItem: () => {} }
+    globalThis.fetch = (url, init) => {
+      if (url.includes('/api/tags')) return Promise.reject(new TypeError('Failed to fetch'))
+      return Promise.resolve({ ok: false, status: 404, text: () => Promise.resolve('') })
+    }
+    await assert.rejects(
+      () => b.chatWithFallback('webgpu', { messages: [{ role: 'user', content: 'hi' }] }, () => {
+        throw new Error('custom fallback error')
+      }),
+      /custom fallback error/
+    )
+  } finally {
+    globalThis.__fakeGen = { mode: 'normal' }
+    globalThis.fetch = origFetch
+    globalThis.localStorage = origSettings
+  }
+})

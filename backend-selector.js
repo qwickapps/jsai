@@ -411,7 +411,11 @@ export async function chat(tier, args) {
 }
 
 // Settings shape: { ollama?: { url, model }, byok?: { provider, apiKey, model, baseUrl } }
-export async function chatWithFallback(tier, args = {}) {
+// fallbackFn (optional): host-app-supplied last resort when every built-in
+// tier fails. Called with `args` only when primary AND all built-in
+// fallbacks are exhausted; its return value is returned as-is. Defaults to
+// null, so existing two-arg calls are unaffected.
+export async function chatWithFallback(tier, args = {}, fallbackFn = null) {
   try {
     return await chat(tier, args)
   } catch (primaryError) {
@@ -440,6 +444,7 @@ export async function chatWithFallback(tier, args = {}) {
         throw primaryError
       }
     }
+    if (fallbackFn) return await fallbackFn(args)
     throw primaryError
   }
 }
