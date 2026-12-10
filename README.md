@@ -65,6 +65,56 @@ budget (`WebGPU generation timed out after …` / `stalled after …`). This req
 transformers.js 3.x bundle in `vendor/`; an older one without
 `InterruptableStoppingCriteria` exported fails loudly before any generation.
 
+## Model validation and fallback chain
+
+`backend-selector.js` exposes `KNOWN_MODELS` — a registry of models the library
+knows how to load and run. Each entry maps a model ID to `{ size, dtype, task,
+requiresChatTemplate }`. The registry is used by `validateModel()` to fail fast on
+typos or unsupported configurations before any `pipeline()` call, and by the fallback
+chain in `loadWebgpuGenerator`.
+
+### `validateModel(modelId, dtype='q4', task='text-generation')`
+
+Validates that a model+dtype+task combination is supported. Returns `true` on
+success; throws descriptive errors on failure:
+
+- **Unknown model:** `Error('Unknown model: ${modelId}. Add it to KNOWN_MODELS or use a known model.')`
+- **Unsupported dtype:** `Error('Model ${modelId} does not support dtype "${dtype}". Supported: ${entry.dtype.join(", ")}.')`
+- **Task mismatch:** `Error('Model ${modelId} is configured for task "${entry.task}", but requested "${task}".')`
+
+Validation runs before any pipeline creation, so an invalid configuration fails
+immediately without attempting model download or loading.
+
+### `configure({ modelFallbacks: [...], maxFallbackAttempts: N })`
+
+Configure the model fallback chain. When the primary `webgpuModel` fails (validation
+error or pipeline-creation error), the chain advances to `modelFallbacks`, bounded by
+`maxFallbackAttempts`. The chain is `[WEBGPU_MODEL, ...MODEL_FALLBACKS].slice(0,
+MAX_FALLBACK_ATTEMPTS)`. If all attempts fail, the last error is thrown with a message
+listing all tried models.
+
+### Example: two-model fallback chain
+
+```js
+backend.configure({
+  webgpuModel: 'onnx-community/SmolLM2-135M-Instruct-ONNX',
+  modelFallbacks: ['Xenova/distilgpt2'],
+  maxFallbackAttempts: 2,
+})
+
+// If SmolLM2 pipeline creation fails (e.g. ONNX Runtime error),
+// the chain tries Xenova/distilgpt2 before exhausting.
+const result = await backend.chat('webgpu', {
+  messages: [{ role: 'user', content: 'hello' }],
+})
+// result.device tells which backend actually executed ('webgpu' or 'wasm').
+```
+
+Pipeline creation validates each model in the chain before calling `pipeline()`, so an
+invalid model (not in `KNOWN_MODELS`, wrong dtype, or wrong task) is rejected before
+any download attempt. This keeps failure modes fast and diagnosable: the error message
+names the model and dtype that failed, not a generic load error.
+
 ## Design principles (see docs/ for the reasoning)
 
 - **Availability detection is cheap and safe to run on every page load.**

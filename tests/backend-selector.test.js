@@ -193,3 +193,133 @@ test("chat('ollama', { timeoutMs }) forwards into the Ollama request's abort tim
     globalThis.fetch = origFetch
   }
 })
+
+// ---------------------------------------------------------------------------
+// UNIT 1: KNOWN_MODELS registry, validateModel, pipeline-creation validation
+// wiring, and the model fallback chain.
+//
+// Module-state isolation: backend-selector.js caches the webgpu generator in
+// a module-level variable and configure() mutates module-level settings. The
+// webgpu tests above already cached a generator on the top-level `backend`
+// import, so each new test below gets a FRESH module instance via a
+// cache-busting query import (guarantees webgpuGenerator === null and default
+// configure state per test), and restores the top-level backend's configure()
+// defaults in try/finally so nothing later is poisoned.
+// ---------------------------------------------------------------------------
+
+let unit1ImportCounter = 0
+async function freshBackend() {
+  return import(`../backend-selector.js?unit1-test-${++unit1ImportCounter}`)
+}
+// Fresh instances share this file's globalThis.window/localStorage/__fakeGen
+// stubs; they only need transformersUrl pointed at the fake bundle.
+function configureFresh(b) {
+  b.configure({ transformersUrl: './tests/fixtures/fake-transformers.mjs' })
+}
+// Restore the top-level backend to its pre-UNIT-1 defaults (SmolLM2 primary,
+// no fallbacks, maxFallbackAttempts 3) so later tests see the original state.
+function restoreTopLevelBackend() {
+  backend.configure({
+    webgpuModel: 'onnx-community/SmolLM2-135M-Instruct-ONNX',
+    modelFallbacks: [],
+    maxFallbackAttempts: 3,
+  })
+}
+
+test('validateModel throws on unknown model', () => {
+  assert.throws(
+    () => backend.validateModel('unknown/model'),
+    /Unknown model/
+  )
+})
+
+test('validateModel throws on unsupported dtype', () => {
+  assert.throws(
+    () => backend.validateModel('onnx-community/SmolLM2-135M-Instruct-ONNX', 'fp16', 'text-generation'),
+    /does not support dtype/
+  )
+})
+
+test('validateModel throws on task mismatch', () => {
+  assert.throws(
+    () => backend.validateModel('onnx-community/SmolLM2-135M-Instruct-ONNX', 'q4', 'text-classification'),
+    /configured for task/
+  )
+})
+
+test('validateModel returns true on valid config', () => {
+  assert.equal(
+    backend.validateModel('onnx-community/SmolLM2-135M-Instruct-ONNX', 'q4', 'text-generation'),
+    true
+  )
+})
+
+test("loadWebgpuGenerator validates before calling pipeline — chat('webgpu') fails fast with the ONNX error", { timeout: 5000 }, async () => {
+  const b = await freshBackend()
+  configureFresh(b)
+  // SmolLM2 is in KNOWN_MODELS (validation passes) but is listed as failing,
+  // so the fake bundle's pipeline() throws a raw ONNX Runtime error. The
+  // default (empty) fallback chain must surface that error, not hang.
+  globalThis.__fakeGen = { mode: 'normal', failingModels: ['onnx-community/SmolLM2-135M-Instruct-ONNX'] }
+  try {
+    await assert.rejects(
+      () => b.chat('webgpu', { messages: [{ role: 'user', content: 'hi' }], timeoutMs: 1000, stallTimeoutMs: 1000 }),
+      /ONNX Runtime error/
+    )
+  } finally {
+    globalThis.__fakeGen = { mode: 'normal' }
+  }
+})
+
+test('model fallback chain tries next model — fallback succeeds on webgpu', { timeout: 5000 }, async () => {
+  const b = await freshBackend()
+  configureFresh(b)
+  b.configure({
+    webgpuModel: 'fail-model',
+    modelFallbacks: ['Xenova/distilgpt2'],
+    maxFallbackAttempts: 2,
+  })
+  globalThis.__fakeGen = { mode: 'normal', failingModels: ['fail-model'] }
+  try {
+    // 'fail-model' fails VALIDATION (not in KNOWN_MODELS) — the chain records
+    // the error and advances to 'Xenova/distilgpt2', which is known/valid and
+    // succeeds on the webgpu pipeline.
+    const result = await b.chat('webgpu', { messages: [{ role: 'user', content: 'hi' }], timeoutMs: 1000, stallTimeoutMs: 1000 })
+    assert.equal(result.content, 'hello world')
+    assert.equal(result.device, 'webgpu')
+  } finally {
+    globalThis.__fakeGen = { mode: 'normal' }
+  }
+})
+
+test('model fallback chain bounded attempts — throws after maxFallbackAttempts, not all fallbacks', { timeout: 5000 }, async () => {
+  const b = await freshBackend()
+  configureFresh(b)
+  // 3 fallbacks configured (4-model chain) but maxFallbackAttempts=2 bounds
+  // the chain to the first 2 models; all are failing, so exactly 2 attempts.
+  b.configure({
+    webgpuModel: 'fail-model-1',
+    modelFallbacks: ['fail-model-2', 'fail-model-3', 'fail-model-4'],
+    maxFallbackAttempts: 2,
+  })
+  globalThis.__fakeGen = {
+    mode: 'normal',
+    failingModels: ['fail-model-1', 'fail-model-2', 'fail-model-3', 'fail-model-4'],
+  }
+  try {
+    await assert.rejects(
+      () => b.chat('webgpu', { messages: [{ role: 'user', content: 'hi' }], timeoutMs: 1000, stallTimeoutMs: 1000 }),
+      (err) => {
+        assert.match(err.message, /fallback attempt\(s\) failed/)
+        assert.match(err.message, /fail-model-1/)
+        assert.match(err.message, /fail-model-2/)
+        // Bounded: the third fallback model must NOT appear in the message.
+        assert.ok(!err.message.includes('fail-model-3'), 'chain exceeded maxFallbackAttempts: ' + err.message)
+        return true
+      }
+    )
+  } finally {
+    globalThis.__fakeGen = { mode: 'normal' }
+  }
+  restoreTopLevelBackend()
+})

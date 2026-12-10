@@ -2,10 +2,15 @@
 set -euo pipefail
 
 # Standalone verification script for UNIT 2:
-# 1. BYOK hang → abort → 'timed out' rejection under 500ms watchdog
+# 1. BYOK hang -> abort -> 'timed out' rejection under 500ms watchdog
 # 2. Ollama timeoutMs=1234 forwarded to scheduled setTimeout delay
+# 3. validateModel export and callable check
+# 4. Fails fast on invalid model (ONNX Runtime error, no hang)
+# 5. Fallback chain tries next model and succeeds
 
 cd "$(dirname "$0")/.."
+
+echo "Section 1-2: BYOK hang->abort and Ollama timeoutMs..."
 
 node --input-type=module -e "
 // Setup fake browser globals matching test file pattern
@@ -24,7 +29,7 @@ globalThis.localStorage = (() => {
 
 import('./backend-selector.js').then(async (backend) => {
   try {
-    // TEST 1: BYOK hang → abort → 'timed out' rejection
+    // TEST 1: BYOK hang -> abort -> 'timed out' rejection
     const origFetch1 = globalThis.fetch
     globalThis.fetch = (url, opts) => new Promise((resolve, reject) => {
       opts.signal.addEventListener('abort', () => {
@@ -50,7 +55,7 @@ import('./backend-selector.js').then(async (backend) => {
       process.exit(1)
     } catch (err) {
       if (!err.message || !err.message.includes('timed out')) {
-        console.error('FAIL: BYOK rejection did not contain \"timed out\":', err.message)
+        console.error('FAIL: BYOK rejection did not contain timed out:', err.message)
         process.exit(1)
       }
     }
@@ -108,3 +113,128 @@ import('./backend-selector.js').then(async (backend) => {
 })
 "
 
+echo "Section 3: validateModel export check..."
+
+node --input-type=module -e "
+const repoRoot = new URL('./', import.meta.url).href
+globalThis.window = { location: { href: repoRoot } }
+Object.defineProperty(globalThis, 'navigator', { value: {}, writable: true, configurable: true })
+globalThis.localStorage = (() => {
+  const s = {}
+  return {
+    getItem: (k) => (k in s ? s[k] : null),
+    setItem: (k, v) => { s[k] = String(v) },
+    removeItem: (k) => { delete s[k] },
+  }
+})()
+
+const backend = await import('./backend-selector.js?verify-3')
+
+if (typeof backend.validateModel !== 'function') {
+  console.error('FAIL: validateModel is not a function')
+  process.exit(1)
+}
+
+// Call with SmolLM2 default + 'q4' + 'text-generation', assert returns true
+const result = backend.validateModel('onnx-community/SmolLM2-135M-Instruct-ONNX', 'q4', 'text-generation')
+if (result !== true) {
+  console.error('FAIL: validateModel did not return true for valid config, got:', result)
+  process.exit(1)
+}
+
+console.log('Section 3 OK')
+process.exit(0)
+"
+
+echo "Section 4: fails fast on invalid model..."
+
+node --input-type=module -e "
+const repoRoot = new URL('./', import.meta.url).href
+globalThis.window = { location: { href: repoRoot } }
+Object.defineProperty(globalThis, 'navigator', { value: {}, writable: true, configurable: true })
+globalThis.localStorage = (() => {
+  const s = {}
+  return {
+    getItem: (k) => (k in s ? s[k] : null),
+    setItem: (k, v) => { s[k] = String(v) },
+    removeItem: (k) => { delete s[k] },
+  }
+})()
+
+// Set failing model BEFORE importing so pipeline() sees it
+globalThis.__fakeGen = { mode: 'normal', failingModels: ['onnx-community/SmolLM2-135M-Instruct-ONNX'] }
+
+// Fresh import with cache-busting query string
+const backend = await import('./backend-selector.js?verify-4')
+backend.configure({ transformersUrl: './tests/fixtures/fake-transformers.mjs' })
+
+// Watchdog to prove no hang -- generous 2000ms for module import + pipeline simulation
+const watchdog = new Promise((_, reject) => {
+  setTimeout(() => reject(new Error('Watchdog: chat did not reject within 2000ms (possible hang)')), 2000)
+})
+
+try {
+  const chatPromise = backend.chat('webgpu', { messages: [{ role: 'user', content: 'hi' }] })
+  await Promise.race([chatPromise, watchdog])
+  console.error('FAIL: chat did not reject')
+  process.exit(1)
+} catch (err) {
+  if (!err.message || !err.message.includes('ONNX Runtime error')) {
+    console.error('FAIL: Expected ONNX Runtime error, got:', err.message)
+    process.exit(1)
+  }
+  // Clean up fake state
+  globalThis.__fakeGen = { mode: 'normal' }
+  console.log('Section 4 OK')
+  process.exit(0)
+}
+"
+
+echo "Section 5: fallback chain tries next model..."
+
+node --input-type=module -e "
+const repoRoot = new URL('./', import.meta.url).href
+globalThis.window = { location: { href: repoRoot } }
+Object.defineProperty(globalThis, 'navigator', { value: {}, writable: true, configurable: true })
+globalThis.localStorage = (() => {
+  const s = {}
+  return {
+    getItem: (k) => (k in s ? s[k] : null),
+    setItem: (k, v) => { s[k] = String(v) },
+    removeItem: (k) => { delete s[k] },
+  }
+})()
+
+// Set failing models BEFORE importing
+globalThis.__fakeGen = { mode: 'normal', failingModels: ['fail'] }
+
+// Fresh import with cache-busting query string
+const backend = await import('./backend-selector.js?verify-5')
+backend.configure({ transformersUrl: './tests/fixtures/fake-transformers.mjs' })
+
+// Configure fallback chain: primary 'fail' (unknown model), fallback to distilgpt2
+backend.configure({
+  webgpuModel: 'fail',
+  modelFallbacks: ['Xenova/distilgpt2'],
+  maxFallbackAttempts: 2,
+})
+
+const result = await backend.chat('webgpu', { messages: [{ role: 'user', content: 'hi' }] })
+
+if (!result.device) {
+  console.error('FAIL: result.device is missing or falsy')
+  process.exit(1)
+}
+
+if (result.content !== 'hello world') {
+  console.error('FAIL: Expected content hello world, got:', result.content)
+  process.exit(1)
+}
+
+// Clean up
+globalThis.__fakeGen = { mode: 'normal' }
+console.log('Section 5 OK')
+process.exit(0)
+"
+
+echo "All sections passed."

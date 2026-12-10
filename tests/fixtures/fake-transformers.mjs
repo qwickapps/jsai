@@ -22,6 +22,14 @@ export class InterruptableStoppingCriteria {
 }
 
 export async function pipeline(task, model, opts) {
+  // failingModels mode: models listed in globalThis.__fakeGen.failingModels
+  // throw here, simulating a raw ONNX Runtime failure at pipeline-creation
+  // time (before any generator call). Read at pipeline() call time so
+  // tests can switch modes without reloading this module.
+  const failingModels = globalThis.__fakeGen && globalThis.__fakeGen.failingModels
+  if (failingModels && failingModels.includes(model)) {
+    throw new Error('ONNX Runtime error 337749000: model not compatible')
+  }
   // The real pipeline is async; the returned generator is what chatWebgpu awaits.
   return async function generate(messages, genOpts) {
     // transformers.js v3 contract: the first streamer.put() is the prompt --
