@@ -800,3 +800,164 @@ test('every catalog id passes validateModel', async () => {
     )
   }
 })
+
+
+// ---------------------------------------------------------------------------
+// UNITS 1+2 (PLAN-11): preloadModel, isModelCached, clearModelCache
+// These follow the freshBackend()/configureFresh() idiom and restore stubs
+// in finally blocks. Cache tests fake globalThis.caches with { open, keys, delete }.
+// ---------------------------------------------------------------------------
+
+test('preloadModel validates before calling loadPipeline — stub called zero times on unknown model', async () => {
+  const b = await freshBackend()
+  configureFresh(b)
+  const stubCalls = []
+  const stubLoader = (...args) => {
+    stubCalls.push(args)
+    return Promise.resolve({ pipeline: async () => ({}) })
+  }
+  await assert.rejects(
+    () => b.preloadModel('unknown/model', { loadPipeline: stubLoader }),
+    /Unknown model/
+  )
+  assert.equal(stubCalls.length, 0, 'stubLoader must be called zero times when validation fails')
+})
+
+test('preloadModel success with stub — calls loadPipeline with correct args and returns true', async () => {
+  const b = await freshBackend()
+  configureFresh(b)
+  const stubCalls = []
+  const progressFn = () => {}
+  const stubLoader = (modelId, opts) => {
+    stubCalls.push({ modelId, opts })
+    return Promise.resolve({ pipeline: async () => ({}) })
+  }
+  const result = await b.preloadModel('onnx-community/SmolLM2-135M-Instruct-ONNX', {
+    loadPipeline: stubLoader,
+    dtype: 'q4',
+    progress_callback: progressFn,
+  })
+  assert.equal(result, true, 'preloadModel returns true on success')
+  assert.equal(stubCalls.length, 1, 'stubLoader called exactly once')
+  assert.equal(stubCalls[0].modelId, 'onnx-community/SmolLM2-135M-Instruct-ONNX')
+  assert.equal(stubCalls[0].opts.dtype, 'q4')
+  assert.equal(stubCalls[0].opts.device, 'webgpu')
+  assert.equal(stubCalls[0].opts.progress_callback, progressFn)
+})
+
+test('isModelCached returns true when cache key includes modelId', async () => {
+  const b = await freshBackend()
+  configureFresh(b)
+  const origCaches = globalThis.caches
+  try {
+    globalThis.caches = {
+      open: async () => ({
+        keys: async () => [{ url: 'https://example.com/onnx-community/SmolLM2-135M-Instruct-ONNX/model.onnx' }],
+      }),
+    }
+    const result = await b.isModelCached('onnx-community/SmolLM2-135M-Instruct-ONNX')
+    assert.equal(result, true)
+  } finally {
+    if (origCaches) globalThis.caches = origCaches
+    else delete globalThis.caches
+  }
+})
+
+test('isModelCached returns false when cache key does not include modelId', async () => {
+  const b = await freshBackend()
+  configureFresh(b)
+  const origCaches = globalThis.caches
+  try {
+    globalThis.caches = {
+      open: async () => ({
+        keys: async () => [{ url: 'https://example.com/Xenova/distilgpt2/model.onnx' }],
+      }),
+    }
+    const result = await b.isModelCached('onnx-community/SmolLM2-135M-Instruct-ONNX')
+    assert.equal(result, false)
+  } finally {
+    if (origCaches) globalThis.caches = origCaches
+    else delete globalThis.caches
+  }
+})
+
+test('isModelCached graceful with no caches — returns false', async () => {
+  const b = await freshBackend()
+  configureFresh(b)
+  const origCaches = globalThis.caches
+  try {
+    delete globalThis.caches
+    const result = await b.isModelCached('any-model')
+    assert.equal(result, false)
+  } finally {
+    if (origCaches) globalThis.caches = origCaches
+  }
+})
+
+test('clearModelCache selective — deletes only matching keys, returns count', async () => {
+  const b = await freshBackend()
+  configureFresh(b)
+  const origCaches = globalThis.caches
+  const fakeKeys = [
+    { url: 'https://example.com/onnx-community/SmolLM2-135M-Instruct-ONNX/model.onnx' },
+    { url: 'https://example.com/Xenova/distilgpt2/model.onnx' },
+  ]
+  try {
+    globalThis.caches = {
+      open: async () => ({
+        keys: async () => [...fakeKeys],
+        delete: async (key) => {
+          const idx = fakeKeys.findIndex(k => k.url === key.url)
+          if (idx !== -1) fakeKeys.splice(idx, 1)
+        },
+      }),
+    }
+    const deleted = await b.clearModelCache('onnx-community/SmolLM2-135M-Instruct-ONNX')
+    assert.equal(deleted, 1, 'deleted exactly one key')
+    assert.equal(fakeKeys.length, 1, 'one key remains')
+    assert.ok(fakeKeys[0].url.includes('distilgpt2'), 'remaining key is distilgpt2')
+  } finally {
+    if (origCaches) globalThis.caches = origCaches
+    else delete globalThis.caches
+  }
+})
+
+test('clearModelCache all when null — deletes all keys, returns total count', async () => {
+  const b = await freshBackend()
+  configureFresh(b)
+  const origCaches = globalThis.caches
+  const fakeKeys = [
+    { url: 'https://example.com/onnx-community/SmolLM2-135M-Instruct-ONNX/model.onnx' },
+    { url: 'https://example.com/Xenova/distilgpt2/model.onnx' },
+  ]
+  try {
+    globalThis.caches = {
+      open: async () => ({
+        keys: async () => [...fakeKeys],
+        delete: async (key) => {
+          const idx = fakeKeys.findIndex(k => k.url === key.url)
+          if (idx !== -1) fakeKeys.splice(idx, 1)
+        },
+      }),
+    }
+    const deleted = await b.clearModelCache()
+    assert.equal(deleted, 2, 'deleted both keys')
+    assert.equal(fakeKeys.length, 0, 'cache keys array is empty')
+  } finally {
+    if (origCaches) globalThis.caches = origCaches
+    else delete globalThis.caches
+  }
+})
+
+test('clearModelCache graceful with no caches — returns 0, does not throw', async () => {
+  const b = await freshBackend()
+  configureFresh(b)
+  const origCaches = globalThis.caches
+  try {
+    delete globalThis.caches
+    const result = await b.clearModelCache('any')
+    assert.equal(result, 0, 'returns 0 when no caches')
+  } finally {
+    if (origCaches) globalThis.caches = origCaches
+  }
+})

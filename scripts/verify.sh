@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 
-# Standalone verification script for UNIT 2:
+# Standalone verification script for UNIT 2+3 (verify sections through 10):
 # 1. BYOK hang -> abort -> 'timed out' rejection under 500ms watchdog
 # 2. Ollama timeoutMs=1234 forwarded to scheduled setTimeout delay
 # 3. validateModel export and callable check
@@ -11,6 +11,7 @@ set -euo pipefail
 # 7. chatWithFallback fallbackFn: all backends fail -> fallbackFn result returned
 # 8. Streaming via stubs: ollama NDJSON + BYOK SSE through chat() with onToken
 # 9. Model catalog helpers runtime proof: getModelCatalog/detectRecommendedModel/compareModels
+# 10. Preloading and cache inspection runtime proof: preloadModel/isModelCached/clearModelCache
 
 cd "$(dirname "$0")/.."
 
@@ -515,6 +516,134 @@ for (const catEntry of catalog) {
 }
 
 console.log('Section 9 OK')
+process.exit(0)
+"
+
+echo "Section 10: Preloading and cache inspection runtime proof..."
+
+node --input-type=module -e "
+const repoRoot = new URL('./', import.meta.url).href
+globalThis.window = { location: { href: repoRoot } }
+Object.defineProperty(globalThis, 'navigator', { value: {}, writable: true, configurable: true })
+globalThis.localStorage = (() => { const s = {}; return { getItem: () => null, setItem: () => {}, removeItem: () => {} } })()
+
+const backend = await import('./backend-selector.js?verify-10')
+
+// (a) preloadModel validation-first: unknown model throws before stub is called
+{
+  const calls = []
+  const stubLoader = (...args) => { calls.push(args); return Promise.resolve({ pipeline: async () => ({}) }) }
+  try {
+    await backend.preloadModel('unknown/model', { loadPipeline: stubLoader })
+    console.error('FAIL (a): preloadModel did not throw for unknown model')
+    process.exit(1)
+  } catch (e) {
+    if (!e.message || !/Unknown model/.test(e.message)) {
+      console.error('FAIL (a): expected /Unknown model/ throw, got:', e.message)
+      process.exit(1)
+    }
+  }
+  if (calls.length !== 0) {
+    console.error('FAIL (a): stubLoader should be called zero times, got:', calls.length)
+    process.exit(1)
+  }
+}
+
+// (b) preloadModel success: returns true, stub called once with correct args
+{
+  const calls = []
+  const fn = (p) => {}
+  const stubLoader = (...args) => { calls.push(args); return Promise.resolve({ pipeline: async () => ({}) }) }
+  const result = await backend.preloadModel('onnx-community/SmolLM2-135M-Instruct-ONNX', {
+    loadPipeline: stubLoader,
+    dtype: 'q4',
+    progress_callback: fn
+  })
+  if (result !== true) {
+    console.error('FAIL (b): expected true, got:', result)
+    process.exit(1)
+  }
+  if (calls.length !== 1) {
+    console.error('FAIL (b): stubLoader should be called once, got:', calls.length)
+    process.exit(1)
+  }
+  const [modelId, opts] = calls[0]
+  if (modelId !== 'onnx-community/SmolLM2-135M-Instruct-ONNX') {
+    console.error('FAIL (b): wrong modelId:', modelId)
+    process.exit(1)
+  }
+  if (!opts || opts.dtype !== 'q4' || opts.device !== 'webgpu' || opts.progress_callback !== fn) {
+    console.error('FAIL (b): wrong opts:', JSON.stringify(opts))
+    process.exit(1)
+  }
+}
+
+// (c) isModelCached with fake cache: true for SmolLM2, false for unknown
+{
+  globalThis.caches = { open: async () => ({ keys: async () => [{ url: 'https://huggingface.co/onnx-community/SmolLM2-135M-Instruct-ONNX/resolve/main/model.onnx' }] }) }
+  const cached = await backend.isModelCached('onnx-community/SmolLM2-135M-Instruct-ONNX')
+  if (cached !== true) {
+    console.error('FAIL (c): expected true for cached model, got:', cached)
+    process.exit(1)
+  }
+  const notCached = await backend.isModelCached('unknown/model')
+  if (notCached !== false) {
+    console.error('FAIL (c): expected false for unknown model, got:', notCached)
+    process.exit(1)
+  }
+  delete globalThis.caches
+}
+
+// (d) isModelCached graceful: no caches -> false
+{
+  const result = await backend.isModelCached('any')
+  if (result !== false) {
+    console.error('FAIL (d): expected false without caches, got:', result)
+    process.exit(1)
+  }
+}
+
+// (e) clearModelCache selective: removes only matching keys
+{
+  const keys = [
+    { url: 'https://huggingface.co/onnx-community/SmolLM2-135M-Instruct-ONNX/resolve/main/model.onnx' },
+    { url: 'https://huggingface.co/Xenova/distilgpt2/resolve/main/model.onnx' }
+  ]
+  globalThis.caches = { open: async () => ({
+    keys: async () => keys,
+    delete: async (key) => { const i = keys.indexOf(key); if (i >= 0) { keys.splice(i, 1); return true } return false }
+  }) }
+  const deleted = await backend.clearModelCache('onnx-community/SmolLM2-135M-Instruct-ONNX')
+  if (deleted !== 1) {
+    console.error('FAIL (e): expected 1 deleted, got:', deleted)
+    process.exit(1)
+  }
+  if (keys.length !== 1 || !keys[0].url.includes('distilgpt2')) {
+    console.error('FAIL (e): expected 1 distilgpt2 key remaining, got:', JSON.stringify(keys))
+    process.exit(1)
+  }
+}
+
+// (f) clearModelCache all: deletes remaining key
+{
+  const deleted = await backend.clearModelCache()
+  if (deleted !== 1) {
+    console.error('FAIL (f): expected 1 deleted, got:', deleted)
+    process.exit(1)
+  }
+}
+
+// (g) clearModelCache graceful: no caches -> 0, no throw
+{
+  delete globalThis.caches
+  const deleted = await backend.clearModelCache('any')
+  if (deleted !== 0) {
+    console.error('FAIL (g): expected 0 without caches, got:', deleted)
+    process.exit(1)
+  }
+}
+
+console.log('Section 10 OK')
 process.exit(0)
 "
 

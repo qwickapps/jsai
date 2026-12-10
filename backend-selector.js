@@ -683,3 +683,80 @@ export function compareModels(modelIds) {
     }
   })
 }
+
+// ---- Model preloading and cache inspection (UNITS 1+2, PLAN-11) ----------
+
+const TRANSFORMERS_CACHE_NAME = 'transformers-cache'
+
+/**
+ * Preload a model pipeline without blocking app startup. Validates first, then
+ * loads via injectable loadPipeline (test seam) or default transformers.js import.
+ * 
+ * NO timeout in v1: pipeline build is not abortable mid-download — a watchdog would
+ * only mask progress, as transformers.js does not expose an abort mechanism for the
+ * download phase itself. The progress_callback shape is { data: { status: 'progress',
+ * loaded: number, total: number } }, passed through to the pipeline builder.
+ * 
+ * @param {string} modelId - Model identifier from KNOWN_MODELS
+ * @param {Object} opts - Configuration
+ * @param {string} [opts.dtype='q4'] - Quantization dtype to use
+ * @param {string} [opts.device] - Device preference (defaults to 'webgpu')
+ * @param {Function} [opts.progress_callback] - Callback for download progress
+ * @param {Function} [opts.loadPipeline] - Injectable test seam (same pattern as fetchImpl)
+ * @returns {Promise<boolean>} true on success, throws on validation or load error
+ */
+export async function preloadModel(modelId, opts = {}) {
+  const { dtype = 'q4', device, progress_callback, loadPipeline } = opts
+  // Validate FIRST — throws before any loader work if model/dtype unknown
+  validateModel(modelId, dtype, 'text-generation')
+  
+  if (loadPipeline) {
+    // Test seam: injected loader (same convention as fetchImpl injection)
+    await loadPipeline(modelId, { dtype, device: device || 'webgpu', progress_callback })
+  } else {
+    // Default loader: dynamic import of transformers.js, same URL as loadWebgpuGenerator
+    const mod = await import(transformersModuleUrl())
+    const { pipeline } = mod
+    await pipeline('text-generation', modelId, { dtype, device: device || 'webgpu', progress_callback })
+  }
+  
+  return true
+}
+
+/**
+ * Check if a model is cached in Cache Storage. Cache Storage is the only cache
+ * jsai can enumerate; transformers.js's internal HTTP cache is NOT visible here
+ * (honesty note: the issue sketch implied otherwise — this is a real limitation).
+ * 
+ * @param {string} modelId - Model identifier to check
+ * @returns {Promise<boolean>} true if any cache key includes modelId, false otherwise
+ */
+export async function isModelCached(modelId) {
+  if (!globalThis.caches) return false // graceful: Node and browsers without Cache Storage
+  const cache = await caches.open(TRANSFORMERS_CACHE_NAME)
+  const keys = await cache.keys()
+  return keys.some(key => key.url.includes(modelId))
+}
+
+/**
+ * Clear model cache entries. When modelId provided, deletes only keys including it;
+ * when null, deletes all. Never throws on missing cache (debug utility).
+ * 
+ * @param {string|null} modelId - Model to clear, or null for all
+ * @returns {Promise<number>} Count of deleted keys
+ */
+export async function clearModelCache(modelId = null) {
+  if (!globalThis.caches) return 0 // debug utility: never throws
+  const cache = await caches.open(TRANSFORMERS_CACHE_NAME)
+  const keys = await cache.keys()
+  
+  let deleted = 0
+  const toDelete = modelId ? keys.filter(key => key.url.includes(modelId)) : keys
+  
+  for (const key of toDelete) {
+    await cache.delete(key)
+    deleted++
+  }
+  
+  return deleted
+}
