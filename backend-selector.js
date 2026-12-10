@@ -90,42 +90,13 @@ export async function detectWebgpu() {
 // asked, and Ollama's server does not implement the preflight response that
 // would allow it. No OLLAMA_ORIGINS setting fixes this. See README "Known
 // limitation: the Ollama tier cannot work from a hosted (non-local) page".
-function isLocalhost() {
-  if (typeof window === 'undefined') return false
-  const host = window.location.hostname
-  return host === 'localhost' || 
-         host === '127.0.0.1' || 
-         host.startsWith('192.168.') || 
-         host.startsWith('10.') ||
-         /^172\.(1[6-9]|2[0-9]|3[01])\./.test(host)
-}
-
 export async function detectOllama(baseUrl = DEFAULT_OLLAMA_URL) {
   try {
     const models = await listOllamaModels(baseUrl)
     if (!models.length) return { available: false, reason: 'Ollama reachable but has no installed models', models: [] }
     return { available: true, reason: `Ollama reachable, ${models.length} model(s) installed`, models }
   } catch (error) {
-    // Check if it's a PNA block (Chrome Private Network Access policy)
-    const isPNA = error.message.includes('loopback') || 
-                  error.message.includes('Private Network Access') ||
-                  error.message.includes('Permission was denied')
-    
-    if (isPNA && !isLocalhost()) {
-      return { 
-        available: false, 
-        reason: 'Blocked by Chrome Private Network Access policy. App must be served from localhost to use Ollama. This is a hard browser security boundary — no OLLAMA_ORIGINS setting fixes it.',
-        isPNA: true,
-        models: []
-      }
-    }
-    
-    return { 
-      available: false, 
-      reason: `Ollama unreachable at ${baseUrl}: ${error.message}. Check that Ollama is running and OLLAMA_ORIGINS includes your app's origin.`,
-      isPNA: false,
-      models: []
-    }
+    return { available: false, reason: `Ollama unreachable at ${baseUrl}: ${error.message}`, models: [] }
   }
 }
 
@@ -164,76 +135,39 @@ async function loadWebgpuGenerator(onProgress) {
   return webgpuGenerator
 }
 
-async function chatWebgpu({ messages, maxTokens = 60, onProgress, timeoutMs = 30000 }) {
+async function chatWebgpu({ messages, maxTokens = 60, onProgress }) {
   const generator = await loadWebgpuGenerator(onProgress)
   const started = performance.now()
-  
-  let tokenCount = 0
-  let timeoutHandle = null
-  let stallHandle = null
-  
-  const clearTimers = () => {
-    if (timeoutHandle) clearTimeout(timeoutHandle)
-    if (stallHandle) clearTimeout(stallHandle)
-  }
-  
-  // Initial timeout: fail if no tokens generated within timeoutMs
-  timeoutHandle = setTimeout(() => {
-    if (tokenCount === 0) {
-      clearTimers()
-      throw new Error(`Inference timeout: no tokens generated after ${timeoutMs}ms`)
-    }
-  }, timeoutMs)
-  
-  try {
-    const out = await generator(messages, { 
-      max_new_tokens: maxTokens, 
-      do_sample: false,
-      callback_function: (tokens) => {
-        tokenCount++
-        // Reset stall timeout on each token
-        if (stallHandle) clearTimeout(stallHandle)
-        stallHandle = setTimeout(() => {
-          clearTimers()
-          throw new Error(`Inference timeout: stalled after ${tokenCount} tokens (no new tokens for 10s)`)
-        }, 10000)
-      }
-    })
-    clearTimers()
-    return {
-      content: out[0].generated_text.at(-1).content,
-      thinking: '',
-      toolCalls: [],
-      totalDurationMs: Math.round(performance.now() - started),
-      loadDurationMs: 0,
-      promptTokens: 0,
-      outputTokens: 0,
-      device: webgpuActualDevice,
-    }
-  } catch (err) {
-    clearTimers()
-    throw err
+  const out = await generator(messages, { max_new_tokens: maxTokens, do_sample: false })
+  return {
+    content: out[0].generated_text.at(-1).content,
+    thinking: '',
+    toolCalls: [],
+    totalDurationMs: Math.round(performance.now() - started),
+    loadDurationMs: 0,
+    promptTokens: 0,
+    outputTokens: 0,
+    // Design requirement from docs/availability-vs-capability.md: which
+    // backend actually executed must be observable, not just which tier
+    // was selected. 'webgpu' requested but genuinely got 'wasm' (~100x
+    // slower) is a real, silent-until-now failure mode this surfaces.
+    device: webgpuActualDevice,
   }
 }
 
 // ---- Ollama adapter -----------------------------------------------------
 // Thin pass-through to the existing, already-tested ollama-client.js.
 
-async function chatOllamaAdapter({ messages, tools, format, maxTokens = 60, model, ollamaUrl, timeoutMs = 300000 }) {
+async function chatOllamaAdapter({ messages, tools, format, maxTokens = 60, model, ollamaUrl }) {
   if (!model) throw new Error('No Ollama model selected')
-  const result = await chatOllama(ollamaUrl || DEFAULT_OLLAMA_URL, {
+  return chatOllama(ollamaUrl || DEFAULT_OLLAMA_URL, {
     model,
     messages,
     tools: tools?.length ? toOpenAiTools(tools) : undefined,
     format,
     options: { num_predict: maxTokens },
     keepAlive: '10m',
-    timeoutMs,
   })
-  return {
-    ...result,
-    device: 'ollama',
-  }
 }
 
 // ---- BYO-key adapter (Groq / OpenRouter, OpenAI-compatible) -------------
@@ -242,55 +176,37 @@ async function chatOllamaAdapter({ messages, tools, format, maxTokens = 60, mode
 // relies on for direct-agent failures, and it's a real, measured data
 // point per the project's own methodology, not a hidden gap.
 
-async function chatByok({ messages, tools, maxTokens = 60, byok, timeoutMs = 30000 }) {
+async function chatByok({ messages, tools, maxTokens = 60, byok }) {
   if (!byok?.apiKey) throw new Error('No API key configured for the selected provider')
   const provider = BYOK_PROVIDERS[byok.provider] || { baseUrl: byok.baseUrl }
   const baseUrl = byok.baseUrl || provider.baseUrl
   const model = byok.model || provider.defaultModel
   const started = performance.now()
-  
-  const controller = new AbortController()
-  const timeoutHandle = setTimeout(() => controller.abort(), timeoutMs)
-  
-  try {
-    const res = await fetch(`${baseUrl.replace(/\/+$/, '')}/chat/completions`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${byok.apiKey}` },
-      body: JSON.stringify({
-        model,
-        messages,
-        max_tokens: maxTokens,
-        temperature: 0,
-        tools: tools?.length ? toOpenAiTools(tools) : undefined,
-      }),
-      signal: controller.signal,
-    })
-    
-    clearTimeout(timeoutHandle)
-    
-    if (!res.ok) {
-      const detail = await res.text().catch(() => '')
-      throw new Error(`${provider.label || byok.provider} chat/completions -> HTTP ${res.status}${detail ? `: ${detail.slice(0, 200)}` : ''}`)
-    }
-    
-    const data = await res.json()
-    const choice = data.choices?.[0]?.message
-    return {
-      content: choice?.content || '',
-      thinking: '',
-      toolCalls: (choice?.tool_calls || []).map((tc) => ({ function: { name: tc.function?.name, arguments: tc.function?.arguments } })),
-      totalDurationMs: Math.round(performance.now() - started),
-      loadDurationMs: 0,
-      promptTokens: data.usage?.prompt_tokens || 0,
-      outputTokens: data.usage?.completion_tokens || 0,
-      device: byok.provider || 'byok',
-    }
-  } catch (err) {
-    clearTimeout(timeoutHandle)
-    if (err.name === 'AbortError') {
-      throw new Error(`BYOK request timed out after ${timeoutMs}ms`)
-    }
-    throw err
+  const res = await fetch(`${baseUrl.replace(/\/+$/, '')}/chat/completions`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${byok.apiKey}` },
+    body: JSON.stringify({
+      model,
+      messages,
+      max_tokens: maxTokens,
+      temperature: 0,
+      tools: tools?.length ? toOpenAiTools(tools) : undefined,
+    }),
+  })
+  if (!res.ok) {
+    const detail = await res.text().catch(() => '')
+    throw new Error(`${provider.label || byok.provider} chat/completions -> HTTP ${res.status}${detail ? `: ${detail.slice(0, 200)}` : ''}`)
+  }
+  const data = await res.json()
+  const choice = data.choices?.[0]?.message
+  return {
+    content: choice?.content || '',
+    thinking: '',
+    toolCalls: (choice?.tool_calls || []).map((tc) => ({ function: { name: tc.function?.name, arguments: tc.function?.arguments } })),
+    totalDurationMs: Math.round(performance.now() - started),
+    loadDurationMs: 0,
+    promptTokens: data.usage?.prompt_tokens || 0,
+    outputTokens: data.usage?.completion_tokens || 0,
   }
 }
 
@@ -301,44 +217,4 @@ export async function chat(tier, args) {
   if (tier === 'ollama') return chatOllamaAdapter(args)
   if (tier === 'byok') return chatByok(args)
   throw new Error(`Unknown or unavailable backend tier: ${tier}`)
-}
-
-// ---- automatic fallback wrapper -------------------------------------------
-// Tries available backends in cascade order. On failure, continues to the
-// next tier. Useful for apps that want maximum resilience without manual
-// detection/selection logic.
-
-export async function chatWithFallback(args, options = {}) {
-  const { timeoutMs = 30000, onFallback } = options
-  const detection = await detectBackends()
-  const settings = loadSettings()
-  
-  // Build ordered tier list based on availability
-  const tiers = []
-  if (detection.webgpu.available) tiers.push('webgpu')
-  if (detection.ollama.available) tiers.push('ollama')
-  if (settings?.byok?.apiKey) tiers.push('byok')
-  
-  if (!tiers.length) {
-    throw new Error('No backends available. Check WebGPU support, Ollama installation, or configure a BYOK API key.')
-  }
-  
-  for (const tier of tiers) {
-    try {
-      return await chat(tier, { ...args, timeoutMs })
-    } catch (err) {
-      onFallback?.({ tier, error: err })
-      // Continue to next tier on failure
-    }
-  }
-  
-  throw new Error(`All available backends failed: ${tiers.join(', ')}`)
-}
-
-export async function chatWithFallbackAndMock(args, fallbackFn, options = {}) {
-  try {
-    return await chatWithFallback(args, options)
-  } catch (err) {
-    return fallbackFn(args)
-  }
 }
