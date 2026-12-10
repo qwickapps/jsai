@@ -175,3 +175,7 @@ cause).
 ## Changelog
 
 See [CHANGELOG.md](CHANGELOG.md) for a history of changes and upcoming releases.
+
+## Integration Guide
+
+See [docs/integration-guide.md](docs/integration-guide.md) for integrating jsai into local-first PWAs (service worker interaction, offline mode, cache management, PNA limitations in production, and debugging).
