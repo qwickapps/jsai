@@ -7,6 +7,7 @@ set -euo pipefail
 # 3. validateModel export and callable check
 # 4. Fails fast on invalid model (ONNX Runtime error, no hang)
 # 5. Fallback chain tries next model and succeeds
+# 6. ONNX error mapping: raw 337749000 code replaced with human advice in chain-exhausted message
 
 cd "$(dirname "$0")/.."
 
@@ -179,8 +180,8 @@ try {
   console.error('FAIL: chat did not reject')
   process.exit(1)
 } catch (err) {
-  if (!err.message || !err.message.includes('ONNX Runtime error')) {
-    console.error('FAIL: Expected ONNX Runtime error, got:', err.message)
+  if (!err.message || !err.message.includes('WASM heap')) {
+    console.error('FAIL: Expected WASM heap error, got:', err.message)
     process.exit(1)
   }
   // Clean up fake state
@@ -235,6 +236,76 @@ if (result.content !== 'hello world') {
 globalThis.__fakeGen = { mode: 'normal' }
 console.log('Section 5 OK')
 process.exit(0)
+"
+
+echo "Section 6: ONNX error mapping with human-readable advice..."
+
+node --input-type=module -e "
+const repoRoot = new URL('./', import.meta.url).href
+globalThis.window = { location: { href: repoRoot } }
+Object.defineProperty(globalThis, 'navigator', { value: {}, writable: true, configurable: true })
+globalThis.localStorage = (() => {
+  const s = {}
+  return {
+    getItem: (k) => (k in s ? s[k] : null),
+    setItem: (k, v) => { s[k] = String(v) },
+    removeItem: (k) => { delete s[k] },
+  }
+})()
+
+// Set failing model with ONNX 337749000 code BEFORE importing
+globalThis.__fakeGen = { mode: 'normal', failingModels: ['onnx-community/SmolLM2-135M-Instruct-ONNX'] }
+
+// Fresh import with cache-busting query string
+const backend = await import('./backend-selector.js?verify-6')
+backend.configure({ transformersUrl: './tests/fixtures/fake-transformers.mjs' })
+
+// Watchdog to ensure chat rejects within 2000ms
+const watchdog = new Promise((_, reject) => {
+  setTimeout(() => reject(new Error('Watchdog: chat did not reject within 2000ms')), 2000)
+})
+
+try {
+  const chatPromise = backend.chat('webgpu', {
+    messages: [{ role: 'user', content: 'hi' }],
+    timeoutMs: 1000,
+    stallTimeoutMs: 1000
+  })
+  await Promise.race([chatPromise, watchdog])
+  console.error('FAIL: chat did not reject')
+  process.exit(1)
+} catch (err) {
+  const msg = err.message || ''
+  
+  // Assert: contains 'q4 quantization' (proves mapping wired in)
+  if (!msg.includes('q4 quantization')) {
+    console.error('FAIL: Expected message to include q4 quantization, got:', msg)
+    process.exit(1)
+  }
+  
+  // Assert: contains 'WASM heap' (proves full mapped message)
+  if (!msg.includes('WASM heap')) {
+    console.error('FAIL: Expected message to include WASM heap, got:', msg)
+    process.exit(1)
+  }
+  
+  // Assert: contains 'fallback attempt' (proves chain-exhausted wrapper)
+  if (!msg.includes('fallback attempt')) {
+    console.error('FAIL: Expected message to include fallback attempt, got:', msg)
+    process.exit(1)
+  }
+  
+  // Assert: does NOT contain raw '337749000' (proves raw code replaced)
+  if (msg.includes('337749000')) {
+    console.error('FAIL: Raw ONNX code 337749000 should not appear in message, got:', msg)
+    process.exit(1)
+  }
+  
+  // Clean up fake state
+  globalThis.__fakeGen = { mode: 'normal' }
+  console.log('Section 6 OK')
+  process.exit(0)
+}
 "
 
 echo "All sections passed."

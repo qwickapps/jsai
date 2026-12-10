@@ -264,7 +264,10 @@ test("loadWebgpuGenerator validates before calling pipeline — chat('webgpu') f
   try {
     await assert.rejects(
       () => b.chat('webgpu', { messages: [{ role: 'user', content: 'hi' }], timeoutMs: 1000, stallTimeoutMs: 1000 }),
-      /ONNX Runtime error/
+      // After UNIT 2 wiring, the raw ONNX code is replaced by the mapped
+      // advice, so the chain-exhausted message carries 'q4 quantization'
+      // instead of the raw 'ONNX Runtime error' string. See UNIT 2 below.
+      /q4 quantization/
     )
   } finally {
     globalThis.__fakeGen = { mode: 'normal' }
@@ -322,4 +325,98 @@ test('model fallback chain bounded attempts — throws after maxFallbackAttempts
     globalThis.__fakeGen = { mode: 'normal' }
   }
   restoreTopLevelBackend()
+})
+
+// ---------------------------------------------------------------------------
+// UNIT 1 (PLAN-31): ONNX_ERROR_CODES frozen table + formatOnnxError pure function.
+// Seven tests covering known code mapping, extraction from Error/string/number,
+// fallback for unknown codes, and table immutability.
+// ---------------------------------------------------------------------------
+
+test('ONNX_ERROR_CODES maps 337749000 to heap-size advice', async () => {
+  const b = await freshBackend()
+  configureFresh(b)
+  const advice = b.ONNX_ERROR_CODES[337749000]
+  assert.ok(advice.includes('q4 quantization'), 'expected q4 quantization advice')
+  assert.ok(advice.includes('WASM heap'), 'expected WASM heap context')
+})
+
+test('formatOnnxError maps known code 337749000', async () => {
+  const b = await freshBackend()
+  configureFresh(b)
+  const result = b.formatOnnxError(337749000, 'test/model', 'q4')
+  assert.equal(result, b.ONNX_ERROR_CODES[337749000])
+})
+
+test('formatOnnxError extracts code from Error message', async () => {
+  const b = await freshBackend()
+  configureFresh(b)
+  const err = new Error('ONNX Runtime error 337749000: model not compatible')
+  const result = b.formatOnnxError(err, 'test/model', 'q4')
+  assert.ok(result.includes('q4 quantization'), 'expected mapped advice, got: ' + result)
+})
+
+test('formatOnnxError extracts code from string', async () => {
+  const b = await freshBackend()
+  configureFresh(b)
+  const result = b.formatOnnxError('ONNX Runtime error 337749000', 'test/model', 'q4')
+  assert.ok(result.includes('q4 quantization'), 'expected mapped advice, got: ' + result)
+})
+
+test('formatOnnxError falls back for unknown code', async () => {
+  const b = await freshBackend()
+  configureFresh(b)
+  const result = b.formatOnnxError(999999999, 'test/model', 'q4')
+  assert.match(result, /Model test\/model failed to initialize \(q4\)/, 'expected fallback message, got: ' + result)
+})
+
+test('formatOnnxError handles Error with no code', async () => {
+  const b = await freshBackend()
+  configureFresh(b)
+  const err = new Error('some random error')
+  const result = b.formatOnnxError(err, 'test/model', 'q4')
+  assert.match(result, /Model test\/model failed to initialize \(q4\): some random error/, 'expected fallback with error text, got: ' + result)
+})
+
+test('ONNX_ERROR_CODES is frozen/immutable', async () => {
+  const b = await freshBackend()
+  configureFresh(b)
+  assert.ok(Object.isFrozen(b.ONNX_ERROR_CODES), 'expected ONNX_ERROR_CODES to be frozen')
+})
+
+// ---------------------------------------------------------------------------
+// UNIT 2 (PLAN-31): formatOnnxError wired into loadWebgpuGenerator's
+// pipeline-error recording. The fake pipeline throws 'ONNX Runtime error
+// 337749000: model not compatible' for failingModels; the mapped message
+// ('Model too large for WASM heap. Try q4 quantization...') must replace the
+// raw code in the chain-exhausted error, while model context (tried-models
+// list) and the fallback wrapper survive.
+// ---------------------------------------------------------------------------
+
+test('pipeline failure surfaces mapped ONNX error in chain-exhausted message', { timeout: 5000 }, async () => {
+  const b = await freshBackend()
+  configureFresh(b)
+  // Default config: SmolLM2 primary is known/valid, so validation passes and
+  // the fake pipeline() throws the raw ONNX code at creation time (webgpu,
+  // then wasm). Both catches record formatOnnxError-mapped messages, and the
+  // chain-exhausted throw carries the last one.
+  globalThis.__fakeGen = { mode: 'normal', failingModels: ['onnx-community/SmolLM2-135M-Instruct-ONNX'] }
+  try {
+    await assert.rejects(
+      () => b.chat('webgpu', { messages: [{ role: 'user', content: 'hi' }], timeoutMs: 1000, stallTimeoutMs: 1000 }),
+      (err) => {
+        // Mapped advice replaced the raw ONNX code.
+        assert.match(err.message, /q4 quantization/, 'expected mapped q4-quantization advice, got: ' + err.message)
+        // Chain-exhausted wrapper still present.
+        assert.match(err.message, /fallback attempt/, 'expected fallback-attempt wrapper, got: ' + err.message)
+        // Raw code must NOT leak through.
+        assert.ok(!err.message.includes('337749000'), 'raw ONNX code should be replaced by mapped message, got: ' + err.message)
+        // Model context survives via the tried-models list.
+        assert.ok(err.message.includes('SmolLM2'), 'expected SmolLM2 in tried-models list, got: ' + err.message)
+        return true
+      }
+    )
+  } finally {
+    globalThis.__fakeGen = { mode: 'normal' }
+  }
 })
