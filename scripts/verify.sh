@@ -9,6 +9,7 @@ set -euo pipefail
 # 5. Fallback chain tries next model and succeeds
 # 6. ONNX error mapping: raw 337749000 code replaced with human advice in chain-exhausted message
 # 7. chatWithFallback fallbackFn: all backends fail -> fallbackFn result returned
+# 8. Streaming via stubs: ollama NDJSON + BYOK SSE through chat() with onToken
 
 cd "$(dirname "$0")/.."
 
@@ -369,6 +370,64 @@ try {
   console.error('FAIL:', err.message)
   process.exit(1)
 }
+"
+
+echo "Section 8: Streaming via stubs..."
+
+node --input-type=module -e "
+const repoRoot = new URL('./', import.meta.url).href
+globalThis.window = { location: { href: repoRoot } }
+Object.defineProperty(globalThis, 'navigator', { value: {}, writable: true, configurable: true })
+globalThis.localStorage = (() => { const s = {}; return { getItem: () => null, setItem: () => {}, removeItem: () => {} } })()
+
+const backend = await import('./backend-selector.js?verify-8')
+
+// Ollama streaming stub
+let ollamaTokens = []
+const ollamaStream = new ReadableStream({
+  start(controller) {
+    controller.enqueue(new TextEncoder().encode('{\"message\":{\"content\":\"A\"},\"model\":\"m\"}\n'))
+    controller.enqueue(new TextEncoder().encode('{\"message\":{\"content\":\"B\"},\"model\":\"m\"}\n'))
+    controller.close()
+  }
+})
+globalThis.fetch = (url) => Promise.resolve({ ok: true, body: ollamaStream, text: () => Promise.resolve('') })
+
+const result1 = await backend.chat('ollama', {
+  messages: [{ role: 'user', content: 'hi' }],
+  model: 'm',
+  onToken: (t) => ollamaTokens.push(t)
+})
+
+if (result1.content !== 'AB' || ollamaTokens.length !== 2) {
+  console.error('FAIL: Ollama streaming', JSON.stringify(result1), ollamaTokens)
+  process.exit(1)
+}
+
+// BYOK streaming stub
+let byokTokens = []
+const byokStream = new ReadableStream({
+  start(controller) {
+    controller.enqueue(new TextEncoder().encode('data: {\"choices\":[{\"delta\":{\"content\":\"X\"}}]}\n'))
+    controller.enqueue(new TextEncoder().encode('data: [DONE]\n'))
+    controller.close()
+  }
+})
+globalThis.fetch = (url) => Promise.resolve({ ok: true, body: byokStream, text: () => Promise.resolve('') })
+
+const result2 = await backend.chat('byok', {
+  messages: [{ role: 'user', content: 'hi' }],
+  byok: { provider: 'groq', apiKey: 'test-key' },
+  onToken: (t) => byokTokens.push(t)
+})
+
+if (result2.content !== 'X' || byokTokens.length !== 1) {
+  console.error('FAIL: BYOK streaming', JSON.stringify(result2), byokTokens)
+  process.exit(1)
+}
+
+console.log('Section 8 OK')
+process.exit(0)
 "
 
 echo "All sections passed."

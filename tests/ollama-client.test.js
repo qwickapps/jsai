@@ -78,3 +78,83 @@ test('ollamaTools maps MCP tool shape to Ollama function-call shape', () => {
     { type: 'function', function: { name: 'n', description: 'd', parameters: { type: 'object' } } },
   ])
 })
+// ─── chatOllamaStream tests ──────────────────────────────────────────────────
+
+test('chatOllamaStream accumulates tokens from NDJSON with mid-line splits', async () => {
+  // Chunks split MID-LINE: first chunk ends inside a JSON value, second completes line 2
+  const chunks = [
+    '{"message":{"content":"He',          // mid-line (no newline)
+    'llo"}}\n{"message":{"content":"!"},"model":"m"}\n',  // completes line 1, then line 2 with model
+  ]
+  const encoder = new TextEncoder()
+  const stream = new ReadableStream({
+    start(controller) {
+      for (const c of chunks) controller.enqueue(encoder.encode(c))
+      controller.close()
+    },
+  })
+  const fakeFetch = () => Promise.resolve({ ok: true, body: stream })
+
+  const tokens = []
+  const result = await mod.chatOllamaStream(
+    'http://x',
+    { model: 'fallback', messages: [{ role: 'user', content: 'hi' }], onToken: (t) => tokens.push(t) },
+    fakeFetch
+  )
+
+  // onToken is called once per complete JSON line's message.content field.
+  // First line yields 'Hello' (split across two stream chunks, proving buffering works).
+  // Second line yields '!' with model 'm'.
+  assert.deepEqual(tokens, ['Hello', '!'])
+  assert.equal(result.content, 'Hello!')
+  assert.equal(result.model, 'm')
+})
+
+test('chatOllamaStream throws OllamaClientError on malformed JSON line', async () => {
+  const stream = new ReadableStream({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode('{bad json}\n'))
+      controller.close()
+    },
+  })
+  const fakeFetch = () => Promise.resolve({ ok: true, body: stream })
+
+  await assert.rejects(
+    () => mod.chatOllamaStream(
+      'http://x',
+      { model: 'm', messages: [{ role: 'user', content: 'hi' }] },
+      fakeFetch
+    ),
+    /malformed JSON/
+  )
+})
+
+test('chatOllamaStream stall timeout aborts and rejects', async () => {
+  // Stream that never enqueues and never closes
+  let streamController = null
+  const stream = new ReadableStream({
+    start(controller) {
+      streamController = controller
+      // Never enqueue, never close — simulates a stalled server
+    },
+  })
+  const fakeFetch = () => Promise.resolve({ ok: true, body: stream })
+
+  const testPromise = mod.chatOllamaStream(
+    'http://x',
+    { model: 'm', messages: [{ role: 'user', content: 'hi' }], stallTimeoutMs: 50 },
+    fakeFetch
+  )
+
+  // Promise.race watchdog so a broken impl fails fast instead of hanging
+  const watchdog = new Promise((_, reject) => setTimeout(() => reject(new Error('watchdog: test timed out')), 2000))
+
+  try {
+    await assert.rejects(Promise.race([testPromise, watchdog]), /timed out/)
+  } finally {
+    // Clean up: close the stream so Node can GC
+    if (streamController) {
+      try { streamController.close() } catch {}
+    }
+  }
+})

@@ -18,7 +18,7 @@
 // docs/availability-vs-capability.md for why capability detection is
 // expensive and must not be probed at runtime the way availability is.
 
-import { chatOllama, listOllamaModels, ollamaTools as toOpenAiTools, DEFAULT_OLLAMA_URL } from './ollama-client.js'
+import { chatOllama, chatOllamaStream, listOllamaModels, ollamaTools as toOpenAiTools, DEFAULT_OLLAMA_URL } from './ollama-client.js'
 
 // Call configure() once, before any other export, to namespace localStorage
 // per host app and/or pick a different default WebGPU model. Optional —
@@ -336,9 +336,26 @@ async function chatWebgpu({ messages, maxTokens = 60, onProgress, timeoutMs = 60
 
 // ---- Ollama adapter -----------------------------------------------------
 // Thin pass-through to the existing, already-tested ollama-client.js.
+// When onToken is a function, route to chatOllamaStream instead; onToken and
+// stallTimeoutMs ride through chat()/chatWithFallback inside `args` untouched.
 
-async function chatOllamaAdapter({ messages, tools, format, maxTokens = 60, model, ollamaUrl, timeoutMs }) {
+async function chatOllamaAdapter({ messages, tools, format, maxTokens = 60, model, ollamaUrl, timeoutMs, onToken, stallTimeoutMs }) {
   if (!model) throw new Error('No Ollama model selected')
+  // Streaming paths use an inactivity timeout (stallTimeoutMs, default 60000
+  // inside chatOllamaStream), NOT the overall timeoutMs, so long generations
+  // that keep producing tokens are never killed by a wall-clock budget.
+  if (typeof onToken === 'function') {
+    return chatOllamaStream(ollamaUrl || DEFAULT_OLLAMA_URL, {
+      model,
+      messages,
+      tools: tools?.length ? toOpenAiTools(tools) : undefined,
+      format,
+      options: { num_predict: maxTokens },
+      keepAlive: '10m',
+      onToken,
+      stallTimeoutMs,
+    })
+  }
   return chatOllama(ollamaUrl || DEFAULT_OLLAMA_URL, {
     model,
     messages,
@@ -356,7 +373,12 @@ async function chatOllamaAdapter({ messages, tools, format, maxTokens = 60, mode
 // relies on for direct-agent failures, and it's a real, measured data
 // point per the project's own methodology, not a hidden gap.
 
-async function chatByok({ messages, tools, maxTokens = 60, byok, timeoutMs = 60000 }) {
+async function chatByok({ messages, tools, maxTokens = 60, byok, timeoutMs = 60000, onToken, stallTimeoutMs, fetchImpl = fetch }) {
+  // Streaming path: when onToken is a function, delegate to chatByokStream
+  // below. The non-streaming path below stays byte-identical to before.
+  if (typeof onToken === 'function') {
+    return chatByokStream({ messages, tools, maxTokens, byok, timeoutMs, stallTimeoutMs, onToken, fetchImpl })
+  }
   if (!byok?.apiKey) throw new Error('No API key configured for the selected provider')
   const provider = BYOK_PROVIDERS[byok.provider] || { baseUrl: byok.baseUrl }
   const baseUrl = byok.baseUrl || provider.baseUrl
@@ -401,8 +423,151 @@ async function chatByok({ messages, tools, maxTokens = 60, byok, timeoutMs = 600
   }
 }
 
+// Streaming BYO chat: same endpoint/headers/body resolution as chatByok, with
+// `stream: true` and SSE (server-sent events) response parsing. Same
+// partial-line buffering pattern as UNIT 1's chatOllamaStream: a string buffer
+// across reader.read() iterations, split on '\n', complete lines processed,
+// remainder carried, buffer flushed at done.
+//
+// stallTimeoutMs (default 60000) is an INACTIVITY timeout that resets on every
+// chunk — not the overall timeoutMs — so long generations that keep producing
+// deltas are never killed by a wall-clock budget. It is implemented by racing
+// reader.read() against the abort signal (same readWithStallGuard approach as
+// chatOllamaStream), which also works with stubbed ReadableStreams that have
+// no connection to the AbortController.
+export async function chatByokStream({ messages, tools, maxTokens = 60, byok, timeoutMs = 60000, stallTimeoutMs = 60000, onToken, fetchImpl = fetch }) {
+  if (!byok?.apiKey) throw new Error('No API key configured for the selected provider')
+  const provider = BYOK_PROVIDERS[byok.provider] || { baseUrl: byok.baseUrl }
+  const baseUrl = byok.baseUrl || provider.baseUrl
+  const model = byok.model || provider.defaultModel
+  const started = performance.now()
+  const controller = new AbortController()
+  let res
+  try {
+    res = await fetchImpl(`${baseUrl.replace(/\/+$/, '')}/chat/completions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${byok.apiKey}` },
+      signal: controller.signal,
+      body: JSON.stringify({
+        model,
+        messages,
+        max_tokens: maxTokens,
+        temperature: 0,
+        tools: tools?.length ? toOpenAiTools(tools) : undefined,
+        stream: true,
+      }),
+    })
+  } catch (error) {
+    if (error.name === 'AbortError') throw new Error(`BYOK chat/completions to ${provider.label || byok.provider} timed out after ${timeoutMs}ms`)
+    throw error
+  }
+  if (!res.ok) {
+    const detail = await res.text().catch(() => '')
+    throw new Error(`${provider.label || byok.provider} chat/completions -> HTTP ${res.status}${detail ? `: ${detail.slice(0, 200)}` : ''}`)
+  }
+
+  // Streaming tool-call fragments (delta.tool_calls) are out of scope for
+  // this streaming path — toolCalls is always returned as [].
+  const toolCalls = []
+  let fullContent = ''
+
+  const reader = res.body.getReader()
+  const decoder = new TextDecoder()
+
+  const processLine = (line) => {
+    const trimmed = line.trim()
+    if (!trimmed) return // skip blank lines (SSE keep-alives / separators)
+    if (trimmed === 'data: [DONE]') return // end-of-stream sentinel
+    if (!trimmed.startsWith('data: ')) return
+    let chunk
+    try {
+      chunk = JSON.parse(trimmed.slice(6))
+    } catch (error) {
+      throw new Error(`BYOK stream: malformed JSON line: ${trimmed}`)
+    }
+    const delta = chunk.choices?.[0]?.delta
+    const content = delta?.content
+    if (typeof content === 'string' && content.length > 0) {
+      if (typeof onToken === 'function') onToken(content)
+      fullContent += content
+    }
+  }
+
+  // Race the read against abort so the stall timeout fires even with stubbed
+  // ReadableStreams that have no connection to the AbortController.
+  const readWithStallGuard = () => {
+    return new Promise((resolve, reject) => {
+      let settled = false
+      const onAbort = () => {
+        if (!settled) { settled = true; reject(new DOMException('The operation was aborted.', 'AbortError')) }
+      }
+      controller.signal.addEventListener('abort', onAbort, { once: true })
+      reader.read().then(
+        (r) => { if (!settled) { settled = true; controller.signal.removeEventListener('abort', onAbort); resolve(r) } },
+        (e) => { if (!settled) { settled = true; controller.signal.removeEventListener('abort', onAbort); reject(e) } }
+      )
+    })
+  }
+
+  let stallTimer = null
+  const resetStallTimer = () => {
+    if (stallTimer) clearTimeout(stallTimer)
+    stallTimer = setTimeout(() => {
+      controller.abort()
+      reader.cancel().catch(() => {})
+    }, stallTimeoutMs)
+  }
+  const clearStallTimer = () => {
+    if (stallTimer) { clearTimeout(stallTimer); stallTimer = null }
+  }
+
+  try {
+    resetStallTimer()
+    let buffer = ''
+    let done = false
+    while (!done) {
+      const { value, done: readerDone } = await readWithStallGuard()
+      done = readerDone
+      if (!done) {
+        resetStallTimer() // inactivity timer resets on every chunk
+        buffer += decoder.decode(value, { stream: true })
+        const lines = buffer.split('\n')
+        buffer = lines.pop() // carry partial-line remainder
+        for (const line of lines) processLine(line)
+      }
+    }
+    buffer += decoder.decode()
+    if (buffer.trim()) processLine(buffer) // flush trailing partial line
+    clearStallTimer()
+  } catch (error) {
+    clearStallTimer()
+    try { reader.cancel().catch(() => {}) } catch {}
+    if (error.name === 'AbortError') {
+      throw new Error(`BYOK stream timed out after ${stallTimeoutMs}ms`)
+    }
+    throw error
+  }
+
+  return {
+    content: fullContent, // empty stream -> content ''
+    thinking: '',
+    toolCalls, // streaming tool-call fragments are out of scope
+    totalDurationMs: Math.round(performance.now() - started),
+    loadDurationMs: 0,
+    // Usage tokens are not sent in SSE deltas without include_usage — out of
+    // scope, reported as 0 like the other streaming paths.
+    promptTokens: 0,
+    outputTokens: 0,
+  }
+}
+
 // ---- unified dispatch -----------------------------------------------------
 
+// No change needed here: tiers dispatch to the adapters (chatOllamaAdapter /
+// chatByok), which branch to their stream variants when args.onToken is a
+// function. chatWithFallback also passes `args` through unchanged to
+// chat()/adapters, so onToken rides along untouched. WebGPU already streams
+// natively via its streamer — no change.
 export async function chat(tier, args) {
   if (tier === 'webgpu') return chatWebgpu(args)
   if (tier === 'ollama') return chatOllamaAdapter(args)

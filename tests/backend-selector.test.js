@@ -535,3 +535,130 @@ test('chatWithFallback propagates error when fallbackFn throws', { timeout: 5000
     globalThis.localStorage = origSettings
   }
 })
+
+// ---------------------------------------------------------------------------
+// UNIT 2 (PLAN-35): chatByokStream SSE streaming + adapter-level routing.
+// These use the freshBackend()/configureFresh()/fetch-stub idiom above and
+// restore fetch/localStorage/__fakeGen in finally.
+// ---------------------------------------------------------------------------
+
+test('chatByokStream accumulates deltas from SSE with mid-line splits and DONE', { timeout: 5000 }, async () => {
+  const b = await freshBackend()
+  configureFresh(b)
+  const origFetch = globalThis.fetch
+  try {
+    // Chunks split MID-LINE: first chunk ends inside a JSON value before the
+    // newline, proving the string buffer carries the remainder across reads.
+    const chunks = [
+      'data: {"choices":[{"del',
+      'ta":{"content":"Hi"}}]}\n',
+      'data: [DONE]\n',
+    ]
+    const encoder = new TextEncoder()
+    const stream = new ReadableStream({
+      start(controller) {
+        for (const chunk of chunks) controller.enqueue(encoder.encode(chunk))
+        controller.close()
+      },
+    })
+    globalThis.fetch = () => Promise.resolve({ ok: true, status: 200, body: stream, text: () => Promise.resolve('') })
+
+    const tokens = []
+    const result = await b.chatByokStream({
+      messages: [{ role: 'user', content: 'hi' }],
+      byok: { provider: 'groq', apiKey: 'test-key' },
+      onToken: (t) => tokens.push(t),
+    })
+    assert.deepEqual(tokens, ['Hi'])
+    assert.equal(result.content, 'Hi')
+    assert.equal(result.thinking, '')
+    assert.deepEqual(result.toolCalls, [])
+  } finally {
+    globalThis.fetch = origFetch
+  }
+})
+
+test('chatByokStream stall timeout rejects with backend name', { timeout: 5000 }, async () => {
+  const b = await freshBackend()
+  configureFresh(b)
+  const origFetch = globalThis.fetch
+  // Stream that never enqueues and never closes — simulates a stalled server.
+  let streamController = null
+  const stream = new ReadableStream({
+    start(controller) {
+      streamController = controller
+    },
+  })
+  try {
+    globalThis.fetch = () => Promise.resolve({ ok: true, status: 200, body: stream, text: () => Promise.resolve('') })
+    const testPromise = b.chatByokStream({
+      messages: [{ role: 'user', content: 'hi' }],
+      byok: { provider: 'groq', apiKey: 'test-key' },
+      stallTimeoutMs: 50,
+    })
+    // Promise.race watchdog so a broken impl fails fast instead of hanging.
+    const watchdog = new Promise((_, reject) => setTimeout(() => reject(new Error('watchdog: test timed out')), 2000))
+    await assert.rejects(Promise.race([testPromise, watchdog]), (err) => {
+      assert.match(err.message, /BYOK/)
+      assert.match(err.message, /timed out/)
+      return true
+    })
+  } finally {
+    globalThis.fetch = origFetch
+    if (streamController) {
+      try { streamController.close() } catch {}
+    }
+  }
+})
+
+test('chat routes to streaming when onToken supplied (ollama and byok)', { timeout: 5000 }, async () => {
+  const b = await freshBackend()
+  configureFresh(b)
+  const origFetch = globalThis.fetch
+  const origSettings = globalThis.localStorage
+  try {
+    globalThis.localStorage = { getItem: () => null, setItem: () => {}, removeItem: () => {} }
+    const encoder = new TextEncoder()
+
+    // (a) Ollama: NDJSON stream via chat('ollama', { ..., onToken }).
+    // onToken rides inside `args` unchanged — the same pass-through that
+    // chatWithFallback relies on (it forwards args untouched to chat()/adapters).
+    const ollamaStream = new ReadableStream({
+      start(controller) {
+        controller.enqueue(encoder.encode('{"message":{"content":"A"},"model":"m"}\n'))
+        controller.enqueue(encoder.encode('{"message":{"content":"B"},"model":"m"}\n'))
+        controller.close()
+      },
+    })
+    const ollamaTokens = []
+    globalThis.fetch = () => Promise.resolve({ ok: true, status: 200, body: ollamaStream, text: () => Promise.resolve('') })
+    const result1 = await b.chat('ollama', {
+      messages: [{ role: 'user', content: 'hi' }],
+      model: 'm',
+      onToken: (t) => ollamaTokens.push(t),
+    })
+    assert.deepEqual(ollamaTokens, ['A', 'B'])
+    assert.equal(result1.content, 'AB')
+
+    // (b) BYOK: SSE stream via chat('byok', { ..., onToken }).
+    const byokStream = new ReadableStream({
+      start(controller) {
+        controller.enqueue(encoder.encode('data: {"choices":[{"delta":{"content":"X"}}]}\n'))
+        controller.enqueue(encoder.encode('data: [DONE]\n'))
+        controller.close()
+      },
+    })
+    const byokTokens = []
+    globalThis.fetch = () => Promise.resolve({ ok: true, status: 200, body: byokStream, text: () => Promise.resolve('') })
+    const result2 = await b.chat('byok', {
+      messages: [{ role: 'user', content: 'hi' }],
+      byok: { provider: 'groq', apiKey: 'test-key' },
+      onToken: (t) => byokTokens.push(t),
+    })
+    assert.ok(byokTokens.length >= 1, 'expected at least one byok token')
+    assert.equal(result2.content, byokTokens.join(''))
+  } finally {
+    globalThis.fetch = origFetch
+    globalThis.localStorage = origSettings
+  }
+})
