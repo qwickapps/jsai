@@ -144,3 +144,52 @@ test('chatWithFallback uses saved ollama URL and lets caller model win', async (
   backend.saveSettings({}) // clean up
 })
 
+test("chat('byok') rejects within timeoutMs on a hanging fetch and names the provider", { timeout: 2000 }, async () => {
+  const origFetch = globalThis.fetch
+  try {
+    globalThis.fetch = (url, opts) => new Promise((resolve, reject) => {
+      opts.signal.addEventListener('abort', () => {
+        const e = new Error('aborted')
+        e.name = 'AbortError'
+        reject(e)
+      })
+    })
+    await assert.rejects(
+      () => backend.chat('byok', { messages: [{ role: 'user', content: 'hi' }], timeoutMs: 50, byok: { provider: 'groq', apiKey: 'k' } }),
+      /groq|byok|timed out/i
+    )
+  } finally {
+    globalThis.fetch = origFetch
+  }
+})
+
+test("chat('byok') uses a 60000ms default timer when timeoutMs is unspecified", async () => {
+  const origFetch = globalThis.fetch
+  const orig = globalThis.setTimeout
+  let delay = null
+  globalThis.setTimeout = (fn, d) => { delay = d; return orig(fn, d) }
+  try {
+    globalThis.fetch = () => Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ choices: [{ message: { content: 'hi' } }] }), text: () => Promise.resolve('') })
+    await backend.chat('byok', { messages: [{ role: 'user', content: 'hi' }], byok: { provider: 'groq', apiKey: 'k' } })
+    assert.equal(delay, 60000)
+  } finally {
+    globalThis.setTimeout = orig
+    globalThis.fetch = origFetch
+  }
+})
+
+
+test("chat('ollama', { timeoutMs }) forwards into the Ollama request's abort timer", async () => {
+  const origFetch = globalThis.fetch
+  const orig = globalThis.setTimeout
+  const delays = []
+  globalThis.setTimeout = (fn, d) => { delays.push(d); return orig(fn, d) }
+  try {
+    globalThis.fetch = fakeFetch
+    await backend.chat('ollama', { messages: [{ role: 'user', content: 'hi' }], model: 'm', timeoutMs: 1234 })
+    assert.ok(delays.includes(1234), `expected 1234 among scheduled delays, got ${JSON.stringify(delays)}`)
+  } finally {
+    globalThis.setTimeout = orig
+    globalThis.fetch = origFetch
+  }
+})
