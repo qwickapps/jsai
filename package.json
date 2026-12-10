@@ -5,5 +5,14 @@
   "type": "module",
   "main": "backend-selector.js",
   "files": ["backend-selector.js", "ollama-client.js"],
-  "license": "UNLICENSED"
+  "scripts": {
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "test:coverage": "vitest run --coverage"
+  },
+  "license": "UNLICENSED",
+  "devDependencies": {
+    "vitest": "^1.0.0",
+    "jsdom": "^23.0.0"
+  }
 }
