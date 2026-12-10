@@ -8,6 +8,7 @@ set -euo pipefail
 # 4. Fails fast on invalid model (ONNX Runtime error, no hang)
 # 5. Fallback chain tries next model and succeeds
 # 6. ONNX error mapping: raw 337749000 code replaced with human advice in chain-exhausted message
+# 7. chatWithFallback fallbackFn: all backends fail -> fallbackFn result returned
 
 cd "$(dirname "$0")/.."
 
@@ -305,6 +306,68 @@ try {
   globalThis.__fakeGen = { mode: 'normal' }
   console.log('Section 6 OK')
   process.exit(0)
+}
+"
+
+echo "Section 7: chatWithFallback with fallbackFn..."
+
+node --input-type=module -e "
+const repoRoot = new URL('./', import.meta.url).href
+globalThis.window = { location: { href: repoRoot } }
+Object.defineProperty(globalThis, 'navigator', { value: {}, writable: true, configurable: true })
+globalThis.localStorage = (() => {
+  const s = {}
+  return {
+    getItem: (k) => (k in s ? s[k] : null),
+    setItem: (k, v) => { s[k] = String(v) },
+    removeItem: (k) => { delete s[k] },
+  }
+})()
+
+// Set failing model BEFORE importing
+globalThis.__fakeGen = { mode: 'normal', failingModels: ['onnx-community/SmolLM2-135M-Instruct-ONNX'] }
+
+// Fresh import with cache-busting query string
+const backend = await import('./backend-selector.js?verify-7')
+backend.configure({ transformersUrl: './tests/fixtures/fake-transformers.mjs' })
+
+// Stub fetch to reject all URLs (Ollama unreachable + BYOK fails)
+const origFetch = globalThis.fetch
+globalThis.fetch = () => Promise.reject(new TypeError('Failed to fetch'))
+
+// Watchdog to ensure chatWithFallback completes within 2000ms
+const watchdog = new Promise((_, reject) => {
+  setTimeout(() => reject(new Error('Watchdog: chatWithFallback did not complete within 2000ms')), 2000)
+})
+
+try {
+  const fallbackPromise = backend.chatWithFallback('webgpu', {
+    messages: [{ role: 'user', content: 'hi' }],
+    timeoutMs: 1000,
+    stallTimeoutMs: 1000
+  }, (args) => ({ content: 'deterministic-mock', _source: 'fallbackFn' }))
+
+  const result = await Promise.race([fallbackPromise, watchdog])
+
+  if (result.content !== 'deterministic-mock') {
+    console.error('FAIL: Expected content deterministic-mock, got:', result.content)
+    process.exit(1)
+  }
+  if (result._source !== 'fallbackFn') {
+    console.error('FAIL: Expected _source fallbackFn, got:', result._source)
+    process.exit(1)
+  }
+
+  // Clean up
+  globalThis.__fakeGen = { mode: 'normal' }
+  globalThis.fetch = origFetch
+  console.log('Section 7 OK')
+  process.exit(0)
+} catch (err) {
+  globalThis.__fakeGen = { mode: 'normal' }
+  globalThis.fetch = origFetch
+  console.error('FAIL:', err.message)
+  process.exit(1)
 }
 "
 
