@@ -95,6 +95,9 @@ function isLocalhost() {
   const host = window.location.hostname
   return host === 'localhost' || 
          host === '127.0.0.1' || 
+         host === '::1' ||
+         host === '[::1]' ||
+         host.endsWith('.localhost') ||
          host.startsWith('192.168.') || 
          host.startsWith('10.') ||
          /^172\.(1[6-9]|2[0-9]|3[01])\./.test(host)
@@ -106,16 +109,16 @@ export async function detectOllama(baseUrl = DEFAULT_OLLAMA_URL) {
     if (!models.length) return { available: false, reason: 'Ollama reachable but has no installed models', models: [] }
     return { available: true, reason: `Ollama reachable, ${models.length} model(s) installed`, models }
   } catch (error) {
-    // Check if it's a PNA block (Chrome Private Network Access policy)
-    const isPNA = error.message.includes('loopback') || 
-                  error.message.includes('Private Network Access') ||
-                  error.message.includes('Permission was denied')
+    // Can't reliably detect PNA from script code — browser gives generic TypeError
+    // PNA-blocked fetches reject with "Failed to fetch", same as when Ollama isn't running
+    // A non-local page trying to reach loopback is *likely* PNA, but we can't confirm
+    const isLikelyPNA = !isLocalhost() && baseUrl.includes('127.0.0.1') || baseUrl.includes('localhost')
     
-    if (isPNA && !isLocalhost()) {
+    if (isLikelyPNA) {
       return { 
         available: false, 
-        reason: 'Blocked by Chrome Private Network Access policy. App must be served from localhost to use Ollama. This is a hard browser security boundary — no OLLAMA_ORIGINS setting fixes it.',
-        isPNA: true,
+        reason: 'Ollama unreachable. If this app is hosted on a non-localhost domain, this is likely blocked by Chrome Private Network Access policy, which cannot be fixed by OLLAMA_ORIGINS. See README for details.',
+        isLikelyPNA: true,
         models: []
       }
     }
@@ -123,7 +126,7 @@ export async function detectOllama(baseUrl = DEFAULT_OLLAMA_URL) {
     return { 
       available: false, 
       reason: `Ollama unreachable at ${baseUrl}: ${error.message}. Check that Ollama is running and OLLAMA_ORIGINS includes your app's origin.`,
-      isPNA: false,
+      isLikelyPNA: false,
       models: []
     }
   }
@@ -164,42 +167,53 @@ async function loadWebgpuGenerator(onProgress) {
   return webgpuGenerator
 }
 
-async function chatWebgpu({ messages, maxTokens = 60, onProgress, timeoutMs = 30000 }) {
+async function chatWebgpu({ messages, maxTokens = 60, onProgress, timeoutMs = 30000, stallTimeoutMs = 10000 }) {
   const generator = await loadWebgpuGenerator(onProgress)
   const started = performance.now()
   
   let tokenCount = 0
-  let timeoutHandle = null
-  let stallHandle = null
+  let timeoutReject, stallReject
   
-  const clearTimers = () => {
-    if (timeoutHandle) clearTimeout(timeoutHandle)
-    if (stallHandle) clearTimeout(stallHandle)
-  }
+  // Create timeout promises that will reject
+  const timeoutPromise = new Promise((_, reject) => {
+    timeoutReject = reject
+  })
+  
+  const stallPromise = new Promise((_, reject) => {
+    stallReject = reject
+  })
   
   // Initial timeout: fail if no tokens generated within timeoutMs
-  timeoutHandle = setTimeout(() => {
+  const timeoutHandle = setTimeout(() => {
     if (tokenCount === 0) {
-      clearTimers()
-      throw new Error(`Inference timeout: no tokens generated after ${timeoutMs}ms`)
+      timeoutReject(new Error(`Inference timeout: no tokens generated after ${timeoutMs}ms`))
     }
   }, timeoutMs)
   
-  try {
-    const out = await generator(messages, { 
-      max_new_tokens: maxTokens, 
-      do_sample: false,
-      callback_function: (tokens) => {
+  // Race the generation against timeout promises
+  const generationPromise = generator(messages, { 
+    max_new_tokens: maxTokens, 
+    do_sample: false,
+    // Use streamer callback to track tokens (transformers.js v3 API)
+    streamer: {
+      put: (tokens) => {
         tokenCount++
         // Reset stall timeout on each token
-        if (stallHandle) clearTimeout(stallHandle)
+        clearTimeout(stallHandle)
         stallHandle = setTimeout(() => {
-          clearTimers()
-          throw new Error(`Inference timeout: stalled after ${tokenCount} tokens (no new tokens for 10s)`)
-        }, 10000)
+          stallReject(new Error(`Inference timeout: stalled after ${tokenCount} tokens (no new tokens for ${stallTimeoutMs}ms)`))
+        }, stallTimeoutMs)
       }
-    })
-    clearTimers()
+    }
+  })
+  
+  try {
+    // Race generation against timeout
+    const out = await Promise.race([generationPromise, timeoutPromise, stallPromise])
+    
+    clearTimeout(timeoutHandle)
+    clearTimeout(stallHandle)
+    
     return {
       content: out[0].generated_text.at(-1).content,
       thinking: '',
@@ -210,9 +224,9 @@ async function chatWebgpu({ messages, maxTokens = 60, onProgress, timeoutMs = 30
       outputTokens: 0,
       device: webgpuActualDevice,
     }
-  } catch (err) {
-    clearTimers()
-    throw err
+  } finally {
+    clearTimeout(timeoutHandle)
+    clearTimeout(stallHandle)
   }
 }
 
@@ -266,14 +280,15 @@ async function chatByok({ messages, tools, maxTokens = 60, byok, timeoutMs = 300
       signal: controller.signal,
     })
     
-    clearTimeout(timeoutHandle)
-    
     if (!res.ok) {
       const detail = await res.text().catch(() => '')
       throw new Error(`${provider.label || byok.provider} chat/completions -> HTTP ${res.status}${detail ? `: ${detail.slice(0, 200)}` : ''}`)
     }
     
+    // Read body with timeout still active (don't clear until fully read)
     const data = await res.json()
+    clearTimeout(timeoutHandle)
+    
     const choice = data.choices?.[0]?.message
     return {
       content: choice?.content || '',
@@ -309,7 +324,7 @@ export async function chat(tier, args) {
 // detection/selection logic.
 
 export async function chatWithFallback(args, options = {}) {
-  const { timeoutMs = 30000, onFallback } = options
+  const { onFallback } = options
   const detection = await detectBackends()
   const settings = loadSettings()
   
@@ -323,22 +338,52 @@ export async function chatWithFallback(args, options = {}) {
     throw new Error('No backends available. Check WebGPU support, Ollama installation, or configure a BYOK API key.')
   }
   
+  const errors = []
+  
   for (const tier of tiers) {
     try {
-      return await chat(tier, { ...args, timeoutMs })
+      // Pass saved settings to each tier
+      const tierArgs = { 
+        ...args,
+        // Ollama needs the model from settings
+        ...(tier === 'ollama' && settings?.ollama?.model ? { model: settings.ollama.model } : {}),
+        ...(tier === 'ollama' && settings?.ollama?.url ? { ollamaUrl: settings.ollama.url } : {}),
+        // BYOK needs the full byok config from settings
+        ...(tier === 'byok' ? { byok: settings?.byok } : {})
+      }
+      
+      return await chat(tier, tierArgs)
     } catch (err) {
+      errors.push({ tier, error: err })
       onFallback?.({ tier, error: err })
       // Continue to next tier on failure
     }
   }
   
-  throw new Error(`All available backends failed: ${tiers.join(', ')}`)
+  // Use AggregateError to preserve all failures
+  throw new AggregateError(
+    errors.map(e => e.error),
+    `All available backends failed: ${tiers.join(', ')}`
+  )
 }
 
 export async function chatWithFallbackAndMock(args, fallbackFn, options = {}) {
+  const errors = []
   try {
-    return await chatWithFallback(args, options)
+    return await chatWithFallback(args, {
+      ...options,
+      onFallback: ({ tier, error }) => {
+        errors.push({ tier, error })
+        options.onFallback?.({ tier, error })
+      }
+    })
   } catch (err) {
-    return fallbackFn(args)
+    // Call fallback with the original args, but log the final error
+    const result = fallbackFn(args)
+    // Attach error info to result if it's an object
+    if (typeof result === 'object' && result !== null) {
+      result._fallbackError = err
+    }
+    return result
   }
 }

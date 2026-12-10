@@ -135,7 +135,7 @@ describe('detectOllama', () => {
     expect(result.models).toEqual([])
   })
 
-  it('detects PNA block on non-localhost origin', async () => {
+  it('detects likely PNA on non-localhost origin', async () => {
     Object.defineProperty(global, 'location', {
       value: {
         hostname: 'example.com',
@@ -146,34 +146,34 @@ describe('detectOllama', () => {
     })
 
     global.fetch = vi.fn().mockRejectedValue(
-      new Error('net::ERR_FAILED - Permission was denied for this request to access the `loopback` address space')
+      new TypeError('Failed to fetch')
     )
 
-    const result = await detectOllama()
+    const result = await detectOllama('http://127.0.0.1:11434')
     
     expect(result.available).toBe(false)
-    expect(result.isPNA).toBe(true)
-    expect(result.reason).toContain('Private Network Access')
-    expect(result.reason).toContain('localhost')
+    expect(result.isLikelyPNA).toBe(true)
+    expect(result.reason).toContain('likely blocked by Chrome Private Network Access')
   })
 
-  it('detects PNA block with "loopback" in error message', async () => {
+  it('does not claim PNA for localhost origin', async () => {
     Object.defineProperty(global, 'location', {
       value: {
-        hostname: 'myapp.com',
-        href: 'https://myapp.com'
+        hostname: 'localhost',
+        href: 'http://localhost:3000'
       },
       writable: true,
       configurable: true
     })
 
     global.fetch = vi.fn().mockRejectedValue(
-      new Error('loopback address blocked')
+      new TypeError('Failed to fetch')
     )
 
     const result = await detectOllama()
     
-    expect(result.isPNA).toBe(true)
+    expect(result.isLikelyPNA).toBe(false)
+    expect(result.reason).toContain('Check that Ollama is running')
   })
 
   it('returns generic error for normal CORS failure on localhost', async () => {
@@ -187,18 +187,18 @@ describe('detectOllama', () => {
     })
 
     global.fetch = vi.fn().mockRejectedValue(
-      new Error('Failed to fetch - CORS policy blocked request')
+      new TypeError('Failed to fetch')
     )
 
     const result = await detectOllama()
     
     expect(result.available).toBe(false)
-    expect(result.isPNA).toBe(false)
+    expect(result.isLikelyPNA).toBe(false)
     expect(result.reason).toContain('unreachable')
     expect(result.reason).toContain('OLLAMA_ORIGINS')
   })
 
-  it('returns generic error for connection refused on localhost', async () => {
+  it('does not claim PNA for connection refused on localhost', async () => {
     Object.defineProperty(global, 'location', {
       value: {
         hostname: '127.0.0.1',
@@ -209,16 +209,16 @@ describe('detectOllama', () => {
     })
 
     global.fetch = vi.fn().mockRejectedValue(
-      new Error('ECONNREFUSED')
+      new TypeError('Failed to fetch')
     )
 
     const result = await detectOllama()
     
-    expect(result.isPNA).toBe(false)
+    expect(result.isLikelyPNA).toBe(false)
     expect(result.reason).toContain('unreachable')
   })
 
-  it('detects localhost correctly for 192.168.x.x addresses', async () => {
+  it('does not claim PNA for LAN IPs', async () => {
     Object.defineProperty(global, 'location', {
       value: {
         hostname: '192.168.1.100',
@@ -229,16 +229,16 @@ describe('detectOllama', () => {
     })
 
     global.fetch = vi.fn().mockRejectedValue(
-      new Error('Permission was denied for this request to access the `loopback` address space')
+      new TypeError('Failed to fetch')
     )
 
     const result = await detectOllama()
     
-    // Should NOT be PNA because we're on a private network
-    expect(result.isPNA).toBe(false)
+    // LAN IPs are treated as local, should not claim PNA
+    expect(result.isLikelyPNA).toBe(false)
   })
 
-  it('detects localhost correctly for 10.x.x.x addresses', async () => {
+  it('does not claim PNA for 10.x.x.x addresses', async () => {
     Object.defineProperty(global, 'location', {
       value: {
         hostname: '10.0.0.50',
@@ -249,15 +249,15 @@ describe('detectOllama', () => {
     })
 
     global.fetch = vi.fn().mockRejectedValue(
-      new Error('Permission was denied')
+      new TypeError('Failed to fetch')
     )
 
     const result = await detectOllama()
     
-    expect(result.isPNA).toBe(false)
+    expect(result.isLikelyPNA).toBe(false)
   })
 
-  it('detects localhost correctly for 172.16-31.x.x addresses', async () => {
+  it('does not claim PNA for 172.16-31.x.x addresses', async () => {
     Object.defineProperty(global, 'location', {
       value: {
         hostname: '172.16.0.1',
@@ -268,12 +268,12 @@ describe('detectOllama', () => {
     })
 
     global.fetch = vi.fn().mockRejectedValue(
-      new Error('Permission was denied')
+      new TypeError('Failed to fetch')
     )
 
     const result = await detectOllama()
     
-    expect(result.isPNA).toBe(false)
+    expect(result.isLikelyPNA).toBe(false)
   })
 })
 

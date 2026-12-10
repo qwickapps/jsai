@@ -78,10 +78,11 @@ problem, and no `OLLAMA_ORIGINS` setting fixes it.** Verified directly, not assu
 public deployment of an app using this library should present the WebGPU or BYOK tier as
 the real options and either hide the Ollama tier or clearly label it "local dev only."
 
-This library does not currently detect PNA-vs-plain-CORS as a distinct failure reason in
-`detectOllama()`'s `reason` string (both surface as a generic "unreachable" message) —
-worth doing, since it would let a host app explain the *right* fix to a user instead of a
-generic "check Ollama is running."
+This library detects likely PNA blocks by checking if the app is hosted on a non-localhost
+domain and trying to reach a loopback address (127.0.0.1/localhost). When this combination
+is detected, `detectOllama()` returns `isLikelyPNA: true` with a message explaining that the
+block cannot be fixed by `OLLAMA_ORIGINS`. Note: browsers give a generic "Failed to fetch"
+error for PNA blocks, so this is a heuristic, not a definitive detection.
 
 ## Consumers
 
