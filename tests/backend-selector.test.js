@@ -1173,3 +1173,290 @@ test('detectBackends emits backend:detection-started + backend:detected', { time
     globalThis.navigator = origNavigator
   }
 })
+
+// PLAN-40: Prove fallbackFn observability - when fallbackFn throws, inference:failed is emitted
+test('chatWithFallback emits inference:failed when fallbackFn itself throws', { timeout: 5000 }, async () => {
+  const b = await freshBackend()
+  configureFresh(b)
+  globalThis.__fakeGen = { mode: 'normal', failingModels: ['onnx-community/SmolLM2-135M-Instruct-ONNX'] }
+  const origFetch = globalThis.fetch
+  const origSettings = globalThis.localStorage
+  const captured = []
+  const listener = (name) => (data) => captured.push([name, data])
+  const listeners = {
+    'tier:selected': listener('tier:selected'),
+    'inference:started': listener('inference:started'),
+    'backend:failed': listener('backend:failed'),
+    'inference:failed': listener('inference:failed'),
+  }
+  for (const [name, fn] of Object.entries(listeners)) events.on(name, fn)
+  try {
+    globalThis.localStorage = { getItem: () => null, setItem: () => {}, removeItem: () => {} }
+    globalThis.fetch = (url) => {
+      if (url.includes('/api/tags')) return Promise.reject(new TypeError('Failed to fetch'))
+      return Promise.resolve({ ok: false, status: 404, text: () => Promise.resolve('') })
+    }
+    const hostError = new Error('host fallback exploded')
+    await assert.rejects(
+      () => b.chatWithFallback('webgpu', { messages: [{ role: 'user', content: 'hi' }], model: 'x' }, async () => {
+        throw hostError
+      }),
+      (err) => {
+        assert.equal(err, hostError, 'promise rejects with the exact host error object')
+        return true
+      }
+    )
+    const names = captured.map(([n]) => n)
+    assert.ok(names.includes('backend:failed'), 'backend:failed should be captured')
+    assert.ok(names.includes('inference:failed'), 'inference:failed should be captured')
+    const failedEntry = captured.find(([n]) => n === 'inference:failed')
+    assert.ok(failedEntry, 'inference:failed entry exists')
+    assert.equal(failedEntry[1].error, hostError, 'inference:failed carries the exact host error object')
+    assert.equal(failedEntry[1].tier, 'webgpu', 'inference:failed names the requested tier')
+  } finally {
+    for (const [name, fn] of Object.entries(listeners)) events.off(name, fn)
+    globalThis.__fakeGen = { mode: 'normal' }
+    globalThis.fetch = origFetch
+    globalThis.localStorage = origSettings
+  }
+})
+
+// ---------------------------------------------------------------------------
+// REVIEWER DEFECT: cascade continuation via localStorage BYOK settings.
+// These two tests exercise the settings?.byok fallback path (backend-selector.js
+// line 652) — distinct from the args.byok path used in the tests above.
+// They MUST fail when the early-throws at lines 649 and 663 are restored,
+// proving they exercise the continuation logic.
+// ---------------------------------------------------------------------------
+
+test('chatWithFallback continues to BYOK when ollama fails', { timeout: 5000 }, async () => {
+  const b = await freshBackend()
+  configureFresh(b)
+  globalThis.__fakeGen = { mode: 'normal', failingModels: ['onnx-community/SmolLM2-135M-Instruct-ONNX'] }
+  const origFetch = globalThis.fetch
+  const origSettings = globalThis.localStorage
+  const captured = []
+  const names = ['inference:completed', 'inference:failed', 'backend:failed', 'backend:fallback']
+  const listeners = names.map((name) => [name, (data) => captured.push([name, data])])
+  for (const [name, fn] of listeners) events.on(name, fn)
+  try {
+    // BYOK settings stored in localStorage (exercises settings?.byok path)
+    const storedSettings = JSON.stringify({
+      ollama: { url: 'http://127.0.0.1:11434' },
+      byok: { provider: 'openai', apiKey: '***', model: 'gpt-4o-mini', baseUrl: 'http://127.0.0.1:9' },
+    })
+    globalThis.localStorage = {
+      getItem: (k) => (k === 'jsai-backend-settings-v1' ? storedSettings : null),
+      setItem: () => {},
+      removeItem: () => {},
+    }
+    globalThis.fetch = (url) => {
+      if (url.includes('/api/tags')) return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ models: [{ name: 'm' }] }), text: () => Promise.resolve('') })
+      if (url.includes('/api/chat')) return Promise.resolve({ ok: false, status: 500, text: () => Promise.resolve('ollama boom') })
+      if (url.includes('/chat/completions')) return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ choices: [{ message: { content: 'byok reply' } }], usage: { prompt_tokens: 5, completion_tokens: 3 } }), text: () => Promise.resolve('') })
+      return Promise.resolve({ ok: false, status: 404, text: () => Promise.resolve('') })
+    }
+    const result = await b.chatWithFallback('webgpu', {
+      messages: [{ role: 'user', content: 'hi' }],
+      model: 'm',
+    })
+    assert.equal(result.content, 'byok reply', 'BYOK result returned')
+    assert.equal(result._fallbackFrom, 'webgpu', '_fallbackFrom names the failed primary tier')
+    assert.deepEqual(captured.filter(([n]) => n === 'backend:failed').map(([, d]) => d.tier), ['webgpu', 'ollama'], 'backend:failed for webgpu then ollama')
+    const fb = captured.filter(([n]) => n === 'backend:fallback')
+    assert.equal(fb.length, 1, 'exactly one backend:fallback')
+    assert.equal(fb[0][1].fromTier, 'webgpu', 'fallback fromTier is webgpu')
+    assert.equal(fb[0][1].toTier, 'byok', 'fallback toTier is byok')
+    assert.equal(captured.filter(([n]) => n === 'inference:completed').length, 1, 'inference:completed fires once')
+    assert.equal(captured.filter(([n]) => n === 'inference:failed').length, 0, 'inference:failed does not fire')
+  } finally {
+    for (const [name, fn] of listeners) events.off(name, fn)
+    globalThis.__fakeGen = { mode: 'normal' }
+    globalThis.fetch = origFetch
+    globalThis.localStorage = origSettings
+  }
+})
+
+test('chatWithFallback continues to fallbackFn when ollama and BYOK both fail', { timeout: 5000 }, async () => {
+  const b = await freshBackend()
+  configureFresh(b)
+  globalThis.__fakeGen = { mode: 'normal', failingModels: ['onnx-community/SmolLM2-135M-Instruct-ONNX'] }
+  const origFetch = globalThis.fetch
+  const origSettings = globalThis.localStorage
+  const captured = []
+  const names = ['inference:completed', 'inference:failed', 'backend:failed', 'backend:fallback']
+  const listeners = names.map((name) => [name, (data) => captured.push([name, data])])
+  for (const [name, fn] of listeners) events.on(name, fn)
+  try {
+    const storedSettings = JSON.stringify({
+      ollama: { url: 'http://127.0.0.1:11434' },
+      byok: { provider: 'openai', apiKey: '***', model: 'gpt-4o-mini', baseUrl: 'http://127.0.0.1:9' },
+    })
+    globalThis.localStorage = {
+      getItem: (k) => (k === 'jsai-backend-settings-v1' ? storedSettings : null),
+      setItem: () => {},
+      removeItem: () => {},
+    }
+    globalThis.fetch = (url) => {
+      if (url.includes('/api/tags')) return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ models: [{ name: 'm' }] }), text: () => Promise.resolve('') })
+      if (url.includes('/api/chat')) return Promise.resolve({ ok: false, status: 500, text: () => Promise.resolve('ollama boom') })
+      if (url.includes('/chat/completions')) return Promise.resolve({ ok: false, status: 500, text: () => Promise.resolve('byok boom') })
+      return Promise.resolve({ ok: false, status: 404, text: () => Promise.resolve('') })
+    }
+    const hostResult = { content: 'host fallback' }
+    const result = await b.chatWithFallback('webgpu', {
+      messages: [{ role: 'user', content: 'hi' }],
+      model: 'm',
+    }, async () => hostResult)
+    assert.strictEqual(result, hostResult, 'fallbackFn return value returned as-is')
+    assert.deepEqual(captured.filter(([n]) => n === 'backend:failed').map(([, d]) => d.tier), ['webgpu', 'ollama', 'byok'], 'backend:failed for all three tiers')
+    assert.equal(captured.filter(([n]) => n === 'backend:fallback').length, 0, 'no backend:fallback for fallbackFn (not a tier)')
+    assert.equal(captured.filter(([n]) => n === 'inference:completed').length, 1, 'inference:completed fires once on fallbackFn success')
+    assert.equal(captured.filter(([n]) => n === 'inference:failed').length, 0, 'inference:failed does not fire')
+  } finally {
+    for (const [name, fn] of listeners) events.off(name, fn)
+    globalThis.__fakeGen = { mode: 'normal' }
+    globalThis.fetch = origFetch
+    globalThis.localStorage = origSettings
+  }
+})
+
+// ---------------------------------------------------------------------------
+// PLAN-40 DEFECT-1 cascade tests: chatWithFallback CONTINUES past failed
+// built-in fallbacks (backend-selector.js lines ~649 and ~663). These three
+// tests lock that continuation: BYOK success after Ollama failure, fallbackFn
+// success after both built-ins fail, and single inference:failed on
+// exhaustion. Restoring either early-throw fails at least one of them.
+// ---------------------------------------------------------------------------
+
+test('cascade continues after Ollama chat failure: BYOK succeeds and short-circuits the rest', { timeout: 5000 }, async () => {
+  const b = await freshBackend()
+  configureFresh(b)
+  globalThis.__fakeGen = { mode: 'normal', failingModels: ['onnx-community/SmolLM2-135M-Instruct-ONNX'] }
+  const origFetch = globalThis.fetch
+  const origSettings = globalThis.localStorage
+  const captured = []
+  const fetchLog = []
+  const names = ['inference:completed', 'inference:failed', 'backend:failed', 'backend:fallback']
+  const listeners = names.map((name) => [name, (data) => captured.push([name, data])])
+  for (const [name, fn] of listeners) events.on(name, fn)
+  let fallbackFnCalls = 0
+  try {
+    globalThis.localStorage = { getItem: () => null, setItem: () => {}, removeItem: () => {} }
+    globalThis.fetch = (url) => {
+      fetchLog.push(String(url))
+      if (url.includes('/api/tags')) return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ models: [{ name: 'llama3' }] }), text: () => Promise.resolve('') })
+      if (url.includes('/api/chat')) return Promise.resolve({ ok: false, status: 500, text: () => Promise.resolve('ollama boom') })
+      if (url.includes('/chat/completions')) return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ choices: [{ message: { content: 'byok reply' } }], usage: { prompt_tokens: 5, completion_tokens: 3 } }), text: () => Promise.resolve('') })
+      return Promise.resolve({ ok: false, status: 404, text: () => Promise.resolve('') })
+    }
+    const result = await b.chatWithFallback('webgpu', {
+      messages: [{ role: 'user', content: 'hi' }],
+      model: 'llama3',
+      byok: { provider: 'openai', apiKey: '***', model: 'gpt-4o-mini', baseUrl: 'http://127.0.0.1:9' },
+    }, async () => { fallbackFnCalls++; return { content: 'host fallback reply' } })
+    assert.equal(result.content, 'byok reply', 'BYOK result returned as-is')
+    assert.equal(result._fallbackFrom, 'webgpu', '_fallbackFrom names the failed primary tier')
+    assert.equal(fallbackFnCalls, 0, 'fallbackFn not reached when BYOK succeeds')
+    const tagsIdx = fetchLog.findIndex((u) => u.includes('/api/tags'))
+    const chatIdx = fetchLog.findIndex((u) => u.includes('/api/chat'))
+    const byokIdx = fetchLog.findIndex((u) => u.includes('/chat/completions'))
+    assert.ok(tagsIdx >= 0 && chatIdx > tagsIdx && byokIdx > chatIdx, 'request order: detection -> ollama chat -> byok')
+    assert.deepEqual(captured.filter(([n]) => n === 'backend:failed').map(([, d]) => d.tier), ['webgpu', 'ollama'], 'backend:failed for webgpu then ollama')
+    const fb = captured.filter(([n]) => n === 'backend:fallback')
+    assert.equal(fb.length, 1, 'exactly one backend:fallback')
+    assert.equal(fb[0][1].fromTier, 'webgpu', 'fallback fromTier is the primary tier')
+    assert.equal(fb[0][1].toTier, 'byok', 'fallback toTier is byok')
+    assert.equal(captured.filter(([n]) => n === 'inference:completed').length, 1, 'inference:completed fires once')
+    assert.equal(captured.filter(([n]) => n === 'inference:failed').length, 0, 'inference:failed does not fire')
+  } finally {
+    for (const [name, fn] of listeners) events.off(name, fn)
+    globalThis.__fakeGen = { mode: 'normal' }
+    globalThis.fetch = origFetch
+    globalThis.localStorage = origSettings
+  }
+})
+
+test('cascade continues after both built-in fallbacks fail: fallbackFn result is returned as-is', { timeout: 5000 }, async () => {
+  const b = await freshBackend()
+  configureFresh(b)
+  globalThis.__fakeGen = { mode: 'normal', failingModels: ['onnx-community/SmolLM2-135M-Instruct-ONNX'] }
+  const origFetch = globalThis.fetch
+  const origSettings = globalThis.localStorage
+  const captured = []
+  const names = ['inference:completed', 'inference:failed', 'backend:failed', 'backend:fallback']
+  const listeners = names.map((name) => [name, (data) => captured.push([name, data])])
+  for (const [name, fn] of listeners) events.on(name, fn)
+  let fallbackFnCalls = 0
+  const hostResult = { content: 'host fallback reply' }
+  try {
+    globalThis.localStorage = { getItem: () => null, setItem: () => {}, removeItem: () => {} }
+    globalThis.fetch = (url) => {
+      if (url.includes('/api/tags')) return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ models: [{ name: 'llama3' }] }), text: () => Promise.resolve('') })
+      if (url.includes('/api/chat')) return Promise.resolve({ ok: false, status: 500, text: () => Promise.resolve('ollama boom') })
+      if (url.includes('/chat/completions')) return Promise.resolve({ ok: false, status: 500, text: () => Promise.resolve('byok boom') })
+      return Promise.resolve({ ok: false, status: 404, text: () => Promise.resolve('') })
+    }
+    const result = await b.chatWithFallback('webgpu', {
+      messages: [{ role: 'user', content: 'hi' }],
+      model: 'llama3',
+      byok: { provider: 'openai', apiKey: '***', model: 'gpt-4o-mini', baseUrl: 'http://127.0.0.1:9' },
+    }, async () => { fallbackFnCalls++; return hostResult })
+    assert.strictEqual(result, hostResult, 'fallbackFn return value returned as-is (same object)')
+    assert.equal(fallbackFnCalls, 1, 'fallbackFn called exactly once')
+    assert.deepEqual(captured.filter(([n]) => n === 'backend:failed').map(([, d]) => d.tier), ['webgpu', 'ollama', 'byok'], 'backend:failed for all three tiers')
+    assert.equal(captured.filter(([n]) => n === 'backend:fallback').length, 0, 'no backend:fallback for fallbackFn (not a tier)')
+    assert.equal(captured.filter(([n]) => n === 'inference:completed').length, 1, 'inference:completed fires once on fallbackFn success')
+    assert.equal(captured.filter(([n]) => n === 'inference:failed').length, 0, 'inference:failed does not fire on fallbackFn success')
+  } finally {
+    for (const [name, fn] of listeners) events.off(name, fn)
+    globalThis.__fakeGen = { mode: 'normal' }
+    globalThis.fetch = origFetch
+    globalThis.localStorage = origSettings
+  }
+})
+
+test('all tiers exhausted without fallbackFn: inference:failed fires exactly once and primary error rethrows', { timeout: 5000 }, async () => {
+  const b = await freshBackend()
+  configureFresh(b)
+  globalThis.__fakeGen = { mode: 'normal', failingModels: ['onnx-community/SmolLM2-135M-Instruct-ONNX'] }
+  const origFetch = globalThis.fetch
+  const origSettings = globalThis.localStorage
+  const captured = []
+  const names = ['inference:completed', 'inference:failed', 'backend:failed', 'backend:fallback']
+  const listeners = names.map((name) => [name, (data) => captured.push([name, data])])
+  for (const [name, fn] of listeners) events.on(name, fn)
+  try {
+    globalThis.localStorage = { getItem: () => null, setItem: () => {}, removeItem: () => {} }
+    globalThis.fetch = (url) => {
+      if (url.includes('/api/tags')) return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ models: [{ name: 'llama3' }] }), text: () => Promise.resolve('') })
+      if (url.includes('/api/chat')) return Promise.resolve({ ok: false, status: 500, text: () => Promise.resolve('ollama boom') })
+      if (url.includes('/chat/completions')) return Promise.resolve({ ok: false, status: 500, text: () => Promise.resolve('byok boom') })
+      return Promise.resolve({ ok: false, status: 404, text: () => Promise.resolve('') })
+    }
+    let rejected = null
+    try {
+      await b.chatWithFallback('webgpu', {
+        messages: [{ role: 'user', content: 'hi' }],
+        model: 'llama3',
+        byok: { provider: 'openai', apiKey: '***', model: 'gpt-4o-mini', baseUrl: 'http://127.0.0.1:9' },
+      })
+    } catch (err) { rejected = err }
+    assert.ok(rejected instanceof Error, 'call rejects with the primary error')
+    assert.deepEqual(captured.filter(([n]) => n === 'backend:failed').map(([, d]) => d.tier), ['webgpu', 'ollama', 'byok'], 'backend:failed for all three tiers')
+    const failed = captured.filter(([n]) => n === 'inference:failed')
+    assert.equal(failed.length, 1, 'inference:failed fires exactly once on exhaustion')
+    assert.equal(failed[0][1].tier, 'webgpu', 'inference:failed names the requested tier')
+    const webgpuFailed = captured.find(([n, d]) => n === 'backend:failed' && d.tier === 'webgpu')
+    assert.equal(failed[0][1].error, webgpuFailed[1].error, 'inference:failed carries the SAME primary error object')
+    assert.equal(captured.filter(([n]) => n === 'inference:completed').length, 0, 'inference:completed does not fire on exhaustion')
+    const byokFailed = captured.find(([n, d]) => n === 'backend:failed' && d.tier === 'byok')
+    assert.ok(byokFailed, 'backend:failed{byok} captured')
+    assert.strictEqual(rejected._fallbackError, byokFailed[1].error, 'latest _fallbackError is strictly the BYOK failure error object')
+  } finally {
+    for (const [name, fn] of listeners) events.off(name, fn)
+    globalThis.__fakeGen = { mode: 'normal' }
+    globalThis.fetch = origFetch
+    globalThis.localStorage = origSettings
+  }
+})

@@ -39,11 +39,14 @@ See `backend-selector.js` for the full API: `detectWebgpu`, `detectOllama`,
 
 When the selected tier fails, `chatWithFallback(tier, args)` retries through the
 cascade instead of throwing: Ollama if `detectOllama()` says it's reachable, then
-BYOK if a key exists. A successful fallback result carries `_fallbackFrom: tier`;
-if the fallback itself fails, the original error is rethrown with `_fallbackError`
-attached (only after the fallback call has settled — never on a pending Promise).
-Credentials come from `saveSettings()`'s shape below; a model or `byok` passed
-explicitly in `args` wins over the saved one.
+BYOK if a key exists, then a host-supplied `fallbackFn` if provided. A successful
+built-in fallback (Ollama or BYOK) carries `_fallbackFrom: tier`; a host `fallbackFn`
+result is returned unannotated. Failures continue through all remaining eligible tiers;
+exhaustion without a host fallback rethrows the primary error, with `_fallbackError`
+attached only when a built-in fallback (Ollama or BYOK) was attempted and failed. A host
+`fallbackFn` returns its result or propagates its own error. Credentials come from
+`saveSettings()`'s shape below; a model or `byok` passed explicit in `args` wins over
+the saved one.
 
 ```js
 backend.saveSettings({

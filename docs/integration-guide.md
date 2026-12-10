@@ -159,7 +159,7 @@ const result = await backend.chatWithFallback(tier, {
 }))
 ```
 
-A successful built-in fallback carries `_fallbackFrom: tier`; if the fallback itself fails, the original error is rethrown with `_fallbackError` attached.
+A successful built-in fallback carries `_fallbackFrom: tier`. Failures continue through all remaining eligible tiers; exhaustion without a host fallback rethrows the primary error, with `_fallbackError` attached only when a built-in fallback (Ollama or BYOK) was attempted and failed. A host `fallbackFn` returns its result or propagates its own error.
 
 **2. Model picker via `getModelCatalog()`.** The catalog exposes the `KNOWN_MODELS` registry for UI display — each entry `{ id, size, sizeBytes, dtype, task, speed, quality, recommended }`, with exactly one `recommended: true` entry (also available as `detectRecommendedModel()`):
 

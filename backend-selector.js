@@ -646,7 +646,7 @@ export async function chatWithFallback(tier, args = {}, fallbackFn = null) {
       } catch (fallbackError) {
         events.emit('backend:failed', { tier: 'ollama', error: fallbackError })
         primaryError._fallbackError = fallbackError
-        throw primaryError
+        // Continue to BYOK check (do not throw yet)
       }
     }
     const byok = (args.byok?.apiKey ? args.byok : settings?.byok) // caller's explicit byok wins
@@ -660,16 +660,24 @@ export async function chatWithFallback(tier, args = {}, fallbackFn = null) {
       } catch (fallbackError) {
         events.emit('backend:failed', { tier: 'byok', error: fallbackError })
         primaryError._fallbackError = fallbackError
-        throw primaryError
+        // Continue to fallbackFn check (do not throw yet)
       }
     }
     if (fallbackFn) {
       // Host-supplied last resort: falls through to a non-built-in tier, so
       // no 'backend:fallback' is emitted for it (fromTier/toTier name tiers;
-      // fallbackFn is not a tier).
-      const result = await fallbackFn(args)
-      events.emit('inference:completed', { durationMs: Date.now() - startedAt })
-      return result
+      // fallbackFn is not a tier). A throw from fallbackFn would otherwise
+      // escape without any 'inference:failed' — the emit below (line ~677)
+      // lives past every rethrow path, so a host observer would never learn
+      // the inference failed (PLAN-40 UNIT 1).
+      try {
+        const result = await fallbackFn(args)
+        events.emit('inference:completed', { durationMs: Date.now() - startedAt })
+        return result
+      } catch (fallbackFnError) {
+        events.emit('inference:failed', { error: fallbackFnError, tier })
+        throw fallbackFnError
+      }
     }
     // The whole call threw — every path above rethrows the primary error
     // after recording its backend:failed, so this is the single exit that
