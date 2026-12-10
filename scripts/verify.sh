@@ -10,6 +10,7 @@ set -euo pipefail
 # 6. ONNX error mapping: raw 337749000 code replaced with human advice in chain-exhausted message
 # 7. chatWithFallback fallbackFn: all backends fail -> fallbackFn result returned
 # 8. Streaming via stubs: ollama NDJSON + BYOK SSE through chat() with onToken
+# 9. Model catalog helpers runtime proof: getModelCatalog/detectRecommendedModel/compareModels
 
 cd "$(dirname "$0")/.."
 
@@ -427,6 +428,93 @@ if (result2.content !== 'X' || byokTokens.length !== 1) {
 }
 
 console.log('Section 8 OK')
+process.exit(0)
+"
+
+echo "Section 9: Model catalog helpers runtime proof..."
+
+node --input-type=module -e "
+const repoRoot = new URL('./', import.meta.url).href
+globalThis.window = { location: { href: repoRoot } }
+Object.defineProperty(globalThis, 'navigator', { value: {}, writable: true, configurable: true })
+globalThis.localStorage = (() => { const s = {}; return { getItem: () => null, setItem: () => {}, removeItem: () => {} } })()
+
+const backend = await import('./backend-selector.js?verify-9')
+
+// (a) Test getModelCatalog: array, length>0, required fields, exactly one recommended
+const catalog = await backend.getModelCatalog()
+if (!Array.isArray(catalog) || catalog.length === 0) {
+  console.error('FAIL: getModelCatalog did not return non-empty array')
+  process.exit(1)
+}
+for (const entry of catalog) {
+  if (!entry.id || !entry.size || !entry.sizeBytes || !entry.dtype || !entry.task || !entry.speed || !entry.quality || typeof entry.recommended !== 'boolean') {
+    console.error('FAIL: catalog entry missing required field:', JSON.stringify(entry))
+    process.exit(1)
+  }
+}
+const recommendedCount = catalog.filter(e => e.recommended).length
+if (recommendedCount !== 1) {
+  console.error('FAIL: Expected exactly 1 recommended, got:', recommendedCount)
+  process.exit(1)
+}
+
+// (b) Test detectRecommendedModel: returns valid id from catalog, robust to no navigator.gpu
+const rec = await backend.detectRecommendedModel()
+const catalogIds = catalog.map(e => e.id)
+if (!catalogIds.includes(rec)) {
+  console.error('FAIL: detectRecommendedModel returned non-catalog id:', rec)
+  process.exit(1)
+}
+
+// (c) Test compareModels with one entry: sizeMB positive integer, downloadTimeEstimateSec ≤1 decimal
+const cmp = backend.compareModels([rec])
+if (!cmp || cmp.length !== 1) {
+  console.error('FAIL: compareModels did not return array with 1 entry')
+  process.exit(1)
+}
+const entry = cmp[0]
+if (!Number.isInteger(entry.sizeMB) || entry.sizeMB <= 0) {
+  console.error('FAIL: sizeMB is not positive integer:', entry.sizeMB)
+  process.exit(1)
+}
+if (typeof entry.downloadTimeEstimateSec !== 'number' || Math.round(entry.downloadTimeEstimateSec * 10) / 10 !== entry.downloadTimeEstimateSec) {
+  console.error('FAIL: downloadTimeEstimateSec not number with ≤1 decimal:', entry.downloadTimeEstimateSec)
+  process.exit(1)
+}
+if (typeof entry.inferenceSpeed !== 'string' || entry.inferenceSpeed.length === 0) {
+  console.error('FAIL: inferenceSpeed is not non-empty string:', entry.inferenceSpeed)
+  process.exit(1)
+}
+if (typeof entry.quality !== 'string' || entry.quality.length === 0) {
+  console.error('FAIL: quality is not non-empty string:', entry.quality)
+  process.exit(1)
+}
+
+// (d) compareModels throws on unknown id
+try {
+  backend.compareModels(['definitely/unknown-model'])
+  console.error('FAIL: compareModels did not throw on unknown id')
+  process.exit(1)
+} catch (e) {
+  if (!e.message || !e.message.includes('Unknown model in catalog')) {
+    console.error('FAIL: compareModels throw message missing expected text:', e.message)
+    process.exit(1)
+  }
+}
+
+// (e) validateModel on every catalog entry
+for (const catEntry of catalog) {
+  try {
+    // Signature: validateModel(modelId, dtype = 'q4', task = 'text-generation')
+    backend.validateModel(catEntry.id, catEntry.dtype[0], catEntry.task)
+  } catch (e) {
+    console.error('FAIL: validateModel threw on valid catalog entry:', catEntry.id, e.message)
+    process.exit(1)
+  }
+}
+
+console.log('Section 9 OK')
 process.exit(0)
 "
 
