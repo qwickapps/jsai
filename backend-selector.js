@@ -46,6 +46,36 @@ export const KNOWN_MODELS = {
   'Xenova/distilgpt2': { size: '82M', dtype: ['q8'], task: 'text-generation', requiresChatTemplate: false }
 }
 
+export const ONNX_ERROR_CODES = Object.freeze({
+  337749000: 'Model too large for WASM heap. Try q4 quantization or a smaller model.',
+  1: 'Generic failure — check model files exist and are not corrupted.',
+  2: 'Context failure — model may be incompatible with this runtime version.',
+  3: 'Out of memory — try a smaller model or q4 quantization.',
+  4: 'Type error — model dtype mismatch with runtime expectations.',
+})
+
+export function formatOnnxError(err, modelId, dtype) {
+  let code = null
+  if (typeof err === 'number') {
+    code = err
+  } else {
+    const num = Number(err)
+    if (!isNaN(num)) {
+      code = num
+    } else {
+      const match = String(err).match(/(\d{6,})/)
+      if (match) code = parseInt(match[1], 10)
+    }
+  }
+
+  if (code !== null && code in ONNX_ERROR_CODES) {
+    return ONNX_ERROR_CODES[code]
+  }
+
+  const errStr = err instanceof Error ? err.message : String(err)
+  return `Model ${modelId} failed to initialize (${dtype}): ${errStr}`
+}
+
 export function validateModel(modelId, dtype = 'q4', task = 'text-generation') {
   const entry = KNOWN_MODELS[modelId]
   if (!entry) throw new Error(`Unknown model: ${modelId}. Add it to KNOWN_MODELS or use a known model.`)
@@ -221,14 +251,14 @@ async function loadWebgpuGenerator(onProgress) {
       webgpuActualDevice = 'webgpu'
       return webgpuGenerator
     } catch (webgpuError) {
-      errors.push(`webgpu pipeline failed for ${modelId} (dtype ${dtype}): ${webgpuError.message}`)
+      errors.push(`webgpu pipeline failed for ${modelId} (dtype ${dtype}): ${formatOnnxError(webgpuError, modelId, dtype)}`)
       try {
         // Adapter probed available but device init still failed (driver-level) — fall back once, same as before.
         webgpuGenerator = await pipeline('text-generation', modelId, { dtype, device: 'wasm', progress_callback: onProgress })
         webgpuActualDevice = 'wasm'
         return webgpuGenerator
       } catch (wasmError) {
-        errors.push(`wasm pipeline failed for ${modelId} (dtype ${dtype}): ${wasmError.message}`)
+        errors.push(`wasm pipeline failed for ${modelId} (dtype ${dtype}): ${formatOnnxError(wasmError, modelId, dtype)}`)
       }
     }
   }
