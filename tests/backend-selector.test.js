@@ -662,3 +662,141 @@ test('chat routes to streaming when onToken supplied (ollama and byok)', { timeo
     globalThis.localStorage = origSettings
   }
 })
+// ---------------------------------------------------------------------------
+// UNITS 1+2 (PLAN-7): getModelCatalog, detectRecommendedModel, compareModels
+// These follow the existing test idiom (freshBackend()/configureFresh()) and
+// restore stubs in finally blocks.
+// ---------------------------------------------------------------------------
+
+test('getModelCatalog returns array with correct shape and exactly one recommended', async () => {
+  const b = await freshBackend()
+  configureFresh(b)
+  const catalog = await b.getModelCatalog()
+  
+  assert.ok(Array.isArray(catalog), 'expected Array')
+  assert.equal(catalog.length, Object.keys(b.KNOWN_MODELS).length, 'length matches KNOWN_MODELS key count')
+  
+  for (const entry of catalog) {
+    assert.ok(typeof entry.id === 'string', 'each entry has id')
+    assert.ok(typeof entry.size === 'string', 'each entry has size')
+    assert.ok(typeof entry.sizeBytes === 'number', 'each entry has sizeBytes')
+    assert.ok(Array.isArray(entry.dtype), 'each entry has dtype array')
+    assert.ok(typeof entry.task === 'string', 'each entry has task')
+    assert.ok(typeof entry.speed === 'string', 'each entry has speed')
+    assert.ok(typeof entry.quality === 'string', 'each entry has quality')
+    assert.ok(typeof entry.recommended === 'boolean', 'each entry has recommended')
+  }
+  
+  const recommendedCount = catalog.filter(e => e.recommended === true).length
+  assert.equal(recommendedCount, 1, 'exactly one recommended===true')
+})
+
+test('getModelCatalog dtype arrays are copies', async () => {
+  const b = await freshBackend()
+  configureFresh(b)
+  const catalog = await b.getModelCatalog()
+  const originalDtype = [...b.KNOWN_MODELS[catalog[0].id].dtype]
+  
+  // Mutate the catalog's dtype array
+  catalog[0].dtype.push('fp16')
+  
+  // Registry entry's dtype should be unchanged
+  assert.deepEqual(b.KNOWN_MODELS[catalog[0].id].dtype, originalDtype, 'registry dtype unchanged after mutation')
+})
+
+test('detectRecommendedModel returns SmolLM2 when WebGPU available', async () => {
+  const b = await freshBackend()
+  configureFresh(b)
+  // Stub navigator.gpu to be available (matches existing WebGPU stub idiom)
+  const origNavigator = globalThis.navigator
+  try {
+    Object.defineProperty(globalThis, 'navigator', {
+      value: { gpu: { requestAdapter: () => Promise.resolve({}) } },
+      writable: true,
+      configurable: true,
+    })
+    const result = await b.detectRecommendedModel()
+    assert.equal(result, 'onnx-community/SmolLM2-135M-Instruct-ONNX')
+  } finally {
+    globalThis.navigator = origNavigator
+  }
+})
+
+test('detectRecommendedModel returns SmolLM2 when WebGPU unavailable', async () => {
+  const b = await freshBackend()
+  configureFresh(b)
+  // Stub navigator.gpu to be unavailable (no gpu property)
+  const origNavigator = globalThis.navigator
+  try {
+    Object.defineProperty(globalThis, 'navigator', {
+      value: {},
+      writable: true,
+      configurable: true,
+    })
+    const result = await b.detectRecommendedModel()
+    // Both device states recommend SmolLM2 — it fits WASM heap fine (see comment in source)
+    assert.equal(result, 'onnx-community/SmolLM2-135M-Instruct-ONNX')
+  } finally {
+    globalThis.navigator = origNavigator
+  }
+})
+
+test('detectRecommendedModel falls back safely when detectWebgpu throws', async () => {
+  const b = await freshBackend()
+  configureFresh(b)
+  // Stub navigator.gpu.requestAdapter to throw
+  const origNavigator = globalThis.navigator
+  try {
+    Object.defineProperty(globalThis, 'navigator', {
+      value: { gpu: { requestAdapter: () => { throw new Error('test throw') } } },
+      writable: true,
+      configurable: true,
+    })
+    const result = await b.detectRecommendedModel()
+    // Must return a valid KNOWN_MODELS id, not crash
+    assert.ok(Object.keys(b.KNOWN_MODELS).includes(result), 'result is a valid KNOWN_MODELS id')
+  } finally {
+    globalThis.navigator = origNavigator
+  }
+})
+
+test('compareModels returns correct shape and sizeMB math', () => {
+  const b = backend // use top-level backend, not fresh, to test exported function
+  const result = b.compareModels(['onnx-community/SmolLM2-135M-Instruct-ONNX'])
+  
+  assert.ok(Array.isArray(result), 'returns array')
+  assert.equal(result.length, 1, 'one entry per model id')
+  
+  const entry = result[0]
+  assert.equal(entry.id, 'onnx-community/SmolLM2-135M-Instruct-ONNX')
+  // SmolLM2 is 135MB = 135_000_000 bytes
+  assert.equal(entry.sizeMB, 135, 'sizeMB === 135')
+  // downloadTimeEstimateSec = Math.round((135e6/5e6)*10)/10 = 27.0
+  assert.equal(entry.downloadTimeEstimateSec, 27, 'downloadTimeEstimateSec === 27')
+  assert.ok(typeof entry.inferenceSpeed === 'string', 'inferenceSpeed present')
+  assert.ok(typeof entry.quality === 'string', 'quality present')
+})
+
+test('compareModels throws on unknown id', () => {
+  const b = backend
+  assert.throws(
+    () => b.compareModels(['unknown/model']),
+    /Unknown model in catalog/,
+    'throws with expected message'
+  )
+})
+
+test('every catalog id passes validateModel', async () => {
+  const b = await freshBackend()
+  configureFresh(b)
+  const catalog = await b.getModelCatalog()
+  
+  for (const entry of catalog) {
+    // validateModel signature: validateModel(modelId, dtype = 'q4', task = 'text-generation')
+    // Use the entry's first dtype and task
+    assert.doesNotThrow(
+      () => b.validateModel(entry.id, entry.dtype[0], entry.task),
+      `validateModel passes for ${entry.id}`
+    )
+  }
+})

@@ -42,8 +42,8 @@ let MAX_FALLBACK_ATTEMPTS = 3
 // validateModel() to fail fast on typos/unsupported dtypes before any
 // pipeline() call, and by the fallback chain in loadWebgpuGenerator.
 export const KNOWN_MODELS = {
-  'onnx-community/SmolLM2-135M-Instruct-ONNX': { size: '135M', dtype: ['q4','q8'], task: 'text-generation', requiresChatTemplate: true },
-  'Xenova/distilgpt2': { size: '82M', dtype: ['q8'], task: 'text-generation', requiresChatTemplate: false }
+  'onnx-community/SmolLM2-135M-Instruct-ONNX': { size: '135M', dtype: ['q4','q8'], task: 'text-generation', requiresChatTemplate: true, sizeBytes: 135_000_000, speed: 'fast', quality: 'medium', recommended: true },
+  'Xenova/distilgpt2': { size: '82M', dtype: ['q8'], task: 'text-generation', requiresChatTemplate: false, sizeBytes: 164_000_000, speed: 'medium', quality: 'low', recommended: false }
 }
 
 export const ONNX_ERROR_CODES = Object.freeze({
@@ -612,4 +612,74 @@ export async function chatWithFallback(tier, args = {}, fallbackFn = null) {
     if (fallbackFn) return await fallbackFn(args)
     throw primaryError
   }
+}
+
+// ---- Model catalog helpers (UNITS 1+2, PLAN-7) --------------------------
+// These three functions expose the KNOWN_MODELS registry to host apps for
+// UI display, model picker integration, and size/speed comparisons.
+
+/**
+ * Returns the full model catalog as an array with copied dtype arrays.
+ * Exactly one entry has recommended===true (the SmolLM2 model).
+ * dtype arrays are copied so callers can't mutate the frozen registry.
+ */
+export async function getModelCatalog() {
+  const recommendedId = await detectRecommendedModel()
+  return Object.entries(KNOWN_MODELS).map(([id, meta]) => ({
+    id,
+    size: meta.size,
+    sizeBytes: meta.sizeBytes,
+    dtype: [...meta.dtype], // copy to prevent mutation of frozen registry
+    task: meta.task,
+    speed: meta.speed,
+    quality: meta.quality,
+    recommended: id === recommendedId,
+  }))
+}
+
+/**
+ * Detects and returns the recommended model ID. Currently returns the same
+ * model (SmolLM2) regardless of WebGPU availability, because SmolLM2 q4
+ * (~135MB) fits comfortably in WASM heap (see ONNX error code 337749000).
+ * 
+ * The detection result affects dtype choice by the host, not the model id:
+ * a host might choose q4 vs q8 based on device capability, but the model
+ * recommendation itself is state-independent. If detectWebgpu() throws,
+ * we treat that as "unavailable" and still return the recommended model.
+ */
+export async function detectRecommendedModel() {
+  try {
+    await detectWebgpu()
+  } catch (_) {
+    // Treat throw as unavailable — same result either way
+  }
+  // Return the id whose registry entry has recommended===true
+  return Object.keys(KNOWN_MODELS).find(id => KNOWN_MODELS[id].recommended)
+}
+
+/**
+ * Compares multiple models by size and estimated download time.
+ * Useful for host-app model picker UIs. downloadTimeEstimateSec assumes
+ * ~5MB/s network throughput (rough estimate, not a guarantee).
+ * 
+ * @param {string[]} modelIds - Array of model IDs from KNOWN_MODELS
+ * @returns {Array<{id: string, sizeMB: number, downloadTimeEstimateSec: number, inferenceSpeed: string, quality: string}>}
+ * @throws {Error} if any modelId is not in KNOWN_MODELS
+ */
+export function compareModels(modelIds) {
+  return modelIds.map(id => {
+    const meta = KNOWN_MODELS[id]
+    if (!meta) throw new Error(`Unknown model in catalog: ${id}`)
+    
+    // Rough download estimate: sizeBytes / (5MB/s) with 1 decimal precision
+    const downloadTimeEstimateSec = Math.round((meta.sizeBytes / 5_000_000) * 10) / 10
+    
+    return {
+      id,
+      sizeMB: Math.round(meta.sizeBytes / 1e6),
+      downloadTimeEstimateSec,
+      inferenceSpeed: meta.speed,
+      quality: meta.quality,
+    }
+  })
 }
