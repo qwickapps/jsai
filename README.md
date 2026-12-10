@@ -171,3 +171,7 @@ cause).
 
 - `raajkumars/sundai-hack138-boston311-mcp` (Sundai Hack 138 project 2)
 - `raajkumars/sundai-hackathon-2026-08-30` (Sundai Hack 138 project 1)
+
+## Changelog
+
+See [CHANGELOG.md](CHANGELOG.md) for a history of changes and upcoming releases.
