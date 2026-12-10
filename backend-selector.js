@@ -35,11 +35,32 @@ let SETTINGS_KEY = 'jsai-backend-settings-v1'
 let WEBGPU_MODEL = 'onnx-community/SmolLM2-135M-Instruct-ONNX'
 let TRANSFORMERS_URL = './vendor/transformers.min.js'
 let MODEL_PATH = './models/'
-export function configure({ namespace, webgpuModel, transformersUrl, modelPath } = {}) {
+let MODEL_FALLBACKS = []
+let MAX_FALLBACK_ATTEMPTS = 3
+
+// Registry of models this library knows how to load and run. Used by
+// validateModel() to fail fast on typos/unsupported dtypes before any
+// pipeline() call, and by the fallback chain in loadWebgpuGenerator.
+export const KNOWN_MODELS = {
+  'onnx-community/SmolLM2-135M-Instruct-ONNX': { size: '135M', dtype: ['q4','q8'], task: 'text-generation', requiresChatTemplate: true },
+  'Xenova/distilgpt2': { size: '82M', dtype: ['q8'], task: 'text-generation', requiresChatTemplate: false }
+}
+
+export function validateModel(modelId, dtype = 'q4', task = 'text-generation') {
+  const entry = KNOWN_MODELS[modelId]
+  if (!entry) throw new Error(`Unknown model: ${modelId}. Add it to KNOWN_MODELS or use a known model.`)
+  if (!entry.dtype.includes(dtype)) throw new Error(`Model ${modelId} does not support dtype "${dtype}". Supported: ${entry.dtype.join(', ')}.`)
+  if (entry.task !== task) throw new Error(`Model ${modelId} is configured for task "${entry.task}", but requested "${task}".`)
+  return true
+}
+
+export function configure({ namespace, webgpuModel, transformersUrl, modelPath, modelFallbacks, maxFallbackAttempts } = {}) {
   if (namespace) SETTINGS_KEY = `jsai-backend-settings-${namespace}-v1`
   if (webgpuModel) WEBGPU_MODEL = webgpuModel
   if (transformersUrl) TRANSFORMERS_URL = transformersUrl
   if (modelPath) MODEL_PATH = modelPath
+  if (modelFallbacks !== undefined) MODEL_FALLBACKS = modelFallbacks
+  if (maxFallbackAttempts !== undefined) MAX_FALLBACK_ATTEMPTS = maxFallbackAttempts
 }
 
 let webgpuGenerator = null // lazily loaded transformers.js pipeline
@@ -172,15 +193,48 @@ async function loadWebgpuGenerator(onProgress) {
   env.allowRemoteModels = false
   env.allowLocalModels = true
   env.localModelPath = new URL(MODEL_PATH, window.location.href).href
-  try {
-    webgpuGenerator = await pipeline('text-generation', WEBGPU_MODEL, { dtype: 'q4', device: 'webgpu', progress_callback: onProgress })
-    webgpuActualDevice = 'webgpu'
-  } catch (_) {
-    // Adapter probed available but device init still failed (driver-level) — fall back once, same as before.
-    webgpuGenerator = await pipeline('text-generation', WEBGPU_MODEL, { dtype: 'q4', device: 'wasm', progress_callback: onProgress })
-    webgpuActualDevice = 'wasm'
+
+  // Fallback chain: the configured model first, then any modelFallbacks,
+  // bounded by maxFallbackAttempts. For each model: validate, then try
+  // webgpu pipeline, then wasm pipeline (existing device-fallback logic).
+  // A validation failure advances the chain (it might not help a later
+  // model), but an invalid configured model with an empty fallback chain
+  // still throws before any pipeline() call — fail fast.
+  const chain = [WEBGPU_MODEL, ...MODEL_FALLBACKS].slice(0, MAX_FALLBACK_ATTEMPTS)
+  const tried = []
+  const errors = []
+  for (const modelId of chain) {
+    tried.push(modelId)
+    // Determine the dtype to use: the first dtype the model supports from its
+    // registry entry (q4 for SmolLM2, q8 for distilgpt2, etc.). If the model
+    // is unknown, validation will throw and we advance.
+    const entry = KNOWN_MODELS[modelId]
+    const dtype = entry ? entry.dtype[0] : 'q4'
+    try {
+      validateModel(modelId, dtype, 'text-generation')
+    } catch (validationError) {
+      errors.push(`validation failed for ${modelId}: ${validationError.message}`)
+      continue
+    }
+    try {
+      webgpuGenerator = await pipeline('text-generation', modelId, { dtype, device: 'webgpu', progress_callback: onProgress })
+      webgpuActualDevice = 'webgpu'
+      return webgpuGenerator
+    } catch (webgpuError) {
+      errors.push(`webgpu pipeline failed for ${modelId} (dtype ${dtype}): ${webgpuError.message}`)
+      try {
+        // Adapter probed available but device init still failed (driver-level) — fall back once, same as before.
+        webgpuGenerator = await pipeline('text-generation', modelId, { dtype, device: 'wasm', progress_callback: onProgress })
+        webgpuActualDevice = 'wasm'
+        return webgpuGenerator
+      } catch (wasmError) {
+        errors.push(`wasm pipeline failed for ${modelId} (dtype ${dtype}): ${wasmError.message}`)
+      }
+    }
   }
-  return webgpuGenerator
+  // Chain exhausted: throw an error listing every tried model and the last
+  // recorded failure, so the caller can diagnose which model/dtype to fix.
+  throw new Error(`All ${tried.length} fallback attempt(s) failed [${tried.join(', ')}]. Last error: ${errors[errors.length - 1]}`)
 }
 
 // Generation runs through transformers.js v3's streamer contract: the
