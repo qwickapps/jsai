@@ -1,5 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { events } from '../events.js'
 
 // ---------------------------------------------------------------------------
 // Fake browser globals (must be set BEFORE backend-selector.js loads)
@@ -959,5 +960,216 @@ test('clearModelCache graceful with no caches — returns 0, does not throw', as
     assert.equal(result, 0, 'returns 0 when no caches')
   } finally {
     if (origCaches) globalThis.caches = origCaches
+  }
+})
+
+
+// ---------------------------------------------------------------------------
+// UNITS 2+3 (PLAN-8): events instrumentation — tier:selected, inference
+// lifecycle (started/completed/failed), backend:fallback, inference:token,
+// and detection events. All tests subscribe to the SINGLETON events emitter
+// (events.js) and unsubscribe in finally; any debugMode touched is reset.
+// Emits are purely additive — these tests assert observability only, never
+// changed behavior.
+// ---------------------------------------------------------------------------
+
+test('chatWithFallback emits tier:selected', async () => {
+  const b = await freshBackend()
+  configureFresh(b)
+  globalThis.__fakeGen = { mode: 'normal' }
+  const seen = []
+  const listener = (data) => seen.push(data)
+  events.on('tier:selected', listener)
+  try {
+    await b.chatWithFallback('webgpu', { messages: [{ role: 'user', content: 'hi' }], timeoutMs: 1000, stallTimeoutMs: 1000 })
+    assert.ok(seen.length >= 1, 'tier:selected should fire at least once')
+    assert.ok(['webgpu', 'ollama', 'byok'].includes(seen[0].tier), `tier:selected carries a valid tier, got ${JSON.stringify(seen[0])}`)
+    assert.equal(seen[0].tier, 'webgpu', 'the requested tier is the selected one on the success path')
+  } finally {
+    events.off('tier:selected', listener)
+    globalThis.__fakeGen = { mode: 'normal' }
+  }
+})
+
+test('chatWithFallback emits inference:started + inference:completed on success', async () => {
+  const b = await freshBackend()
+  configureFresh(b)
+  globalThis.__fakeGen = { mode: 'normal' }
+  const started = []
+  const completed = []
+  const startedListener = (data) => started.push(data)
+  const completedListener = (data) => completed.push(data)
+  events.on('inference:started', startedListener)
+  events.on('inference:completed', completedListener)
+  try {
+    const result = await b.chatWithFallback('webgpu', {
+      messages: [{ role: 'user', content: 'hi' }, { role: 'assistant', content: 'there' }],
+      timeoutMs: 1000,
+      stallTimeoutMs: 1000,
+    })
+    assert.equal(result.content, 'hello world', 'behavior unchanged by instrumentation')
+    assert.equal(started.length, 1, 'inference:started fires exactly once')
+    assert.equal(typeof started[0].messageCount, 'number', 'messageCount is a number')
+    assert.equal(started[0].messageCount, 2, 'messageCount matches the messages array length')
+    assert.ok(!('messages' in started[0]), 'PRIVACY: inference:started must NOT carry the messages array')
+    assert.equal(completed.length, 1, 'inference:completed fires exactly once')
+    assert.equal(typeof completed[0].durationMs, 'number', 'durationMs is a number')
+  } finally {
+    events.off('inference:started', startedListener)
+    events.off('inference:completed', completedListener)
+    globalThis.__fakeGen = { mode: 'normal' }
+  }
+})
+
+test('chatWithFallback emits inference:failed on throw', { timeout: 5000 }, async () => {
+  const b = await freshBackend()
+  configureFresh(b)
+  globalThis.__fakeGen = { mode: 'normal', failingModels: ['onnx-community/SmolLM2-135M-Instruct-ONNX'] }
+  const origFetch = globalThis.fetch
+  const origSettings = globalThis.localStorage
+  const failed = []
+  const failedListener = (data) => failed.push(data)
+  events.on('inference:failed', failedListener)
+  try {
+    // No saved settings -> BYOK branch skipped (no apiKey).
+    globalThis.localStorage = { getItem: () => null, setItem: () => {}, removeItem: () => {} }
+    // /api/tags rejects (Ollama unreachable), other URLs 404 (BYOK fails).
+    globalThis.fetch = (url, init) => {
+      if (url.includes('/api/tags')) return Promise.reject(new TypeError('Failed to fetch'))
+      return Promise.resolve({ ok: false, status: 404, text: () => Promise.resolve('') })
+    }
+    await assert.rejects(
+      () => b.chatWithFallback('webgpu', { messages: [{ role: 'user', content: 'hi' }] }),
+      /fallback attempt/
+    )
+    assert.equal(failed.length, 1, 'inference:failed fires exactly once')
+    assert.ok(failed[0].error instanceof Error, 'inference:failed carries the Error')
+    assert.equal(failed[0].tier, 'webgpu', 'inference:failed names the tier the call was for')
+  } finally {
+    events.off('inference:failed', failedListener)
+    globalThis.__fakeGen = { mode: 'normal' }
+    globalThis.fetch = origFetch
+    globalThis.localStorage = origSettings
+  }
+})
+
+test('chatWithFallback emits backend:fallback', { timeout: 5000 }, async () => {
+  const b = await freshBackend()
+  configureFresh(b)
+  globalThis.__fakeGen = { mode: 'normal', failingModels: ['onnx-community/SmolLM2-135M-Instruct-ONNX'] }
+  const origFetch = globalThis.fetch
+  const origSettings = globalThis.localStorage
+  const fallbacks = []
+  const fallbackListener = (data) => fallbacks.push(data)
+  events.on('backend:fallback', fallbackListener)
+  try {
+    // No saved settings; Ollama detection succeeds -> primary 'webgpu' fails,
+    // ollama fallback succeeds.
+    globalThis.localStorage = { getItem: () => null, setItem: () => {}, removeItem: () => {} }
+    globalThis.fetch = (url, init) => {
+      if (url.includes('/api/tags')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: () => Promise.resolve({ models: [{ name: 'llama3' }] }),
+          text: () => Promise.resolve(''),
+        })
+      }
+      if (url.includes('/api/chat')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: () => Promise.resolve({ message: { content: 'ollama reply' } }),
+          text: () => Promise.resolve(''),
+        })
+      }
+      return Promise.resolve({ ok: false, status: 404, text: () => Promise.resolve('') })
+    }
+    const result = await b.chatWithFallback('webgpu', { messages: [{ role: 'user', content: 'hi' }], model: 'llama3' })
+    assert.equal(result.content, 'ollama reply', 'fallback result returned')
+    assert.equal(fallbacks.length, 1, 'backend:fallback fires exactly once')
+    assert.equal(fallbacks[0].fromTier, 'webgpu', 'fromTier is the failing primary tier')
+    assert.equal(fallbacks[0].toTier, 'ollama', 'toTier is the succeeding fallback tier')
+    assert.ok(typeof fallbacks[0].reason === 'string' && fallbacks[0].reason.length > 0, 'backend:fallback carries a reason')
+  } finally {
+    events.off('backend:fallback', fallbackListener)
+    globalThis.__fakeGen = { mode: 'normal' }
+    globalThis.fetch = origFetch
+    globalThis.localStorage = origSettings
+  }
+})
+
+test('chatByokStream emits inference:token', { timeout: 5000 }, async () => {
+  const b = await freshBackend()
+  configureFresh(b)
+  const origFetch = globalThis.fetch
+  const tokenEvents = []
+  const tokenListener = (data) => tokenEvents.push(data)
+  events.on('inference:token', tokenListener)
+  try {
+    // SSE stream with two content tokens plus the DONE sentinel.
+    const encoder = new TextEncoder()
+    const stream = new ReadableStream({
+      start(controller) {
+        controller.enqueue(encoder.encode('data: {"choices":[{"delta":{"content":"He"}}]}\n'))
+        controller.enqueue(encoder.encode('data: {"choices":[{"delta":{"content":"llo"}}]}\n'))
+        controller.enqueue(encoder.encode('data: [DONE]\n'))
+        controller.close()
+      },
+    })
+    globalThis.fetch = () => Promise.resolve({ ok: true, status: 200, body: stream, text: () => Promise.resolve('') })
+    const tokens = []
+    const result = await b.chatByokStream({
+      messages: [{ role: 'user', content: 'hi' }],
+      byok: { provider: 'groq', apiKey: 'test-key' },
+      onToken: (t) => tokens.push(t),
+    })
+    assert.deepEqual(tokens, ['He', 'llo'], 'onToken behavior unchanged')
+    assert.equal(tokenEvents.length, 2, 'inference:token fires once per emitted token')
+    assert.deepEqual(tokenEvents.map((e) => e.token), ['He', 'llo'], 'each event carries { token }')
+    assert.equal(result.content, 'Hello', 'full content still accumulated')
+  } finally {
+    events.off('inference:token', tokenListener)
+    globalThis.fetch = origFetch
+  }
+})
+
+test('detectBackends emits backend:detection-started + backend:detected', { timeout: 5000 }, async () => {
+  const b = await freshBackend()
+  configureFresh(b)
+  const origFetch = globalThis.fetch
+  const origNavigator = globalThis.navigator
+  const started = []
+  const detected = []
+  const startedListener = () => started.push(true)
+  const detectedListener = (data) => detected.push(data)
+  events.on('backend:detection-started', startedListener)
+  events.on('backend:detected', detectedListener)
+  try {
+    // WebGPU unavailable (navigator.gpu absent — existing stub idiom),
+    // Ollama reachable via the fake /api/tags fetch.
+    Object.defineProperty(globalThis, 'navigator', { value: {}, writable: true, configurable: true })
+    globalThis.fetch = (url, init) => {
+      if (url.includes('/api/tags')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: () => Promise.resolve({ models: [{ name: 'm' }] }),
+          text: () => Promise.resolve(''),
+        })
+      }
+      return Promise.resolve({ ok: false, status: 404, text: () => Promise.resolve('') })
+    }
+    const result = await b.detectBackends('http://127.0.0.1:11434')
+    assert.equal(started.length, 1, 'backend:detection-started fires once at entry')
+    assert.equal(detected.length, 1, 'backend:detected fires once before return')
+    assert.deepEqual(detected[0], { webgpu: result.webgpu, ollama: result.ollama }, 'detected payload matches the real detection summary')
+    assert.equal(detected[0].ollama.available, true, 'ollama reported available with the stubbed /api/tags')
+    assert.equal(detected[0].webgpu.available, false, 'webgpu reported unavailable with no navigator.gpu')
+  } finally {
+    events.off('backend:detection-started', startedListener)
+    events.off('backend:detected', detectedListener)
+    globalThis.fetch = origFetch
+    globalThis.navigator = origNavigator
   }
 })

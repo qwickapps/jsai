@@ -1,3 +1,8 @@
+// events.js is a zero-dependency leaf module (imports nothing) — no cycle
+// is possible with this import. Emitting is purely additive; the emitter
+// isolates throwing listeners per-call.
+import { events } from './events.js'
+
 export const DEFAULT_OLLAMA_URL = 'http://127.0.0.1:11434'
 
 export class OllamaClientError extends Error {
@@ -167,6 +172,9 @@ export async function chatOllamaStream(baseUrl, request, fetchImpl = fetch) {
     const content = chunk.message?.content
     if (typeof content === 'string' && content.length > 0) {
       if (typeof request.onToken === 'function') request.onToken(content)
+      // UNIT 2 (PLAN-8): observability only — the onToken call above is the
+      // behavior path; this emit carries the token for host logging.
+      events.emit('inference:token', { token: content })
       fullContent += content
     }
     if (typeof chunk.message?.thinking === 'string') thinking = chunk.message.thinking
