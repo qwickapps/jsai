@@ -12,6 +12,8 @@ set -euo pipefail
 # 8. Streaming via stubs: ollama NDJSON + BYOK SSE through chat() with onToken
 # 9. Model catalog helpers runtime proof: getModelCatalog/detectRecommendedModel/compareModels
 # 10. Preloading and cache inspection runtime proof: preloadModel/isModelCached/clearModelCache
+# 11. Event system runtime proof: detection/tier/inference/fallback events on the
+#     singleton, throwing-listener isolation, debug-mode '[jsai]' capture format
 
 cd "$(dirname "$0")/.."
 
@@ -647,4 +649,286 @@ console.log('Section 10 OK')
 process.exit(0)
 "
 
+echo "Section 11: Event system runtime proof..."
+
+node --input-type=module -e "
+const repoRoot = new URL('./', import.meta.url).href
+globalThis.window = { location: { href: repoRoot } }
+Object.defineProperty(globalThis, 'navigator', { value: {}, writable: true, configurable: true })
+globalThis.localStorage = (() => { const s = {}; return { getItem: () => null, setItem: () => {}, removeItem: () => {} } })()
+
+// Fresh import with cache-busting query string (matches Sections 4-10 idiom).
+// events.js is a leaf module with no query on the specifier, so the SAME
+// singleton instance is shared by this script and by backend-selector.js.
+const { events, setDebugMode, getDebugMode } = await import('./events.js')
+const backend = await import('./backend-selector.js?verify-11')
+backend.configure({ transformersUrl: './tests/fixtures/fake-transformers.mjs' })
+
+// Subscribe collectors to the singleton BEFORE running; collect fired event
+// names + payloads into arrays. Every collector is removed in finally.
+const fired = [] // { event, data }
+const collectors = []
+function collect(event) {
+  const cb = (data) => { fired.push({ event, data }) }
+  collectors.push([event, cb])
+  events.on(event, cb)
+  return cb
+}
+const EVENT_NAMES = ['backend:detection-started', 'backend:detected', 'tier:selected', 'inference:started', 'inference:completed', 'backend:failed', 'backend:fallback', 'inference:token']
+for (const name of EVENT_NAMES) collect(name)
+
+const origFetch = globalThis.fetch
+try {
+  // (a) detectBackends() with stubbed fetch -> detection events fired.
+  globalThis.fetch = (url) => {
+    if (url.includes('/api/tags')) {
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ models: [{ name: 'm' }] }), text: () => Promise.resolve('') })
+    }
+    return Promise.resolve({ ok: false, status: 404, text: () => Promise.resolve('') })
+  }
+  const detection = await backend.detectBackends('http://127.0.0.1:11434')
+  if (!fired.some(f => f.event === 'backend:detection-started')) {
+    console.error('FAIL (a): backend:detection-started did not fire')
+    process.exit(1)
+  }
+  if (!fired.some(f => f.event === 'backend:detected')) {
+    console.error('FAIL (a): backend:detected did not fire')
+    process.exit(1)
+  }
+  const detected = fired.find(f => f.event === 'backend:detected').data
+  if (!detected || !detected.webgpu || !detected.ollama) {
+    console.error('FAIL (a): backend:detected payload missing webgpu/ollama summary:', JSON.stringify(detected))
+    process.exit(1)
+  }
+
+  // (b) chatWithFallback success path: ollama stubbed via fetch (Sections 1/5
+  // idiom) -> tier:selected, inference:started (messageCount, NO messages),
+  // inference:completed (numeric durationMs) fired in sane order.
+  const markB = fired.length
+  globalThis.fetch = (url) => {
+    if (url.includes('/api/tags')) {
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ models: [{ name: 'm' }] }), text: () => Promise.resolve('') })
+    }
+    if (url.includes('/api/chat')) {
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ message: { content: 'ollama reply' }, model: 'm', prompt_eval_count: 3, eval_count: 4 }), text: () => Promise.resolve('') })
+    }
+    return Promise.resolve({ ok: false, status: 404, text: () => Promise.resolve('') })
+  }
+  const resultB = await backend.chatWithFallback('ollama', { messages: [{ role: 'user', content: 'hi' }], model: 'm' })
+  if (!resultB || resultB.content !== 'ollama reply') {
+    console.error('FAIL (b): expected ollama reply content, got:', JSON.stringify(resultB))
+    process.exit(1)
+  }
+  const bEvents = fired.slice(markB).map(f => f.event)
+  const idxTier = bEvents.indexOf('tier:selected')
+  const idxStarted = bEvents.indexOf('inference:started')
+  const idxCompleted = bEvents.lastIndexOf('inference:completed')
+  if (idxTier === -1 || idxStarted === -1 || idxCompleted === -1) {
+    console.error('FAIL (b): missing expected events in order:', JSON.stringify(bEvents))
+    process.exit(1)
+  }
+  if (!(idxTier < idxStarted && idxStarted < idxCompleted)) {
+    console.error('FAIL (b): event order not sane (tier:selected < inference:started < inference:completed):', JSON.stringify(bEvents))
+    process.exit(1)
+  }
+  const startedPayload = fired.slice(markB).find(f => f.event === 'inference:started').data
+  if (typeof startedPayload.messageCount !== 'number' || startedPayload.messageCount !== 1) {
+    console.error('FAIL (b): inference:started messageCount not 1:', JSON.stringify(startedPayload))
+    process.exit(1)
+  }
+  if ('messages' in startedPayload) {
+    console.error('FAIL (b): PRIVACY violation — inference:started must NOT carry the messages key')
+    process.exit(1)
+  }
+  const completedPayload = fired.slice(markB).filter(f => f.event === 'inference:completed').pop().data
+  if (typeof completedPayload.durationMs !== 'number') {
+    console.error('FAIL (b): inference:completed durationMs not a number:', JSON.stringify(completedPayload))
+    process.exit(1)
+  }
+
+  // (c) Failure path: primary tier fails, ollama fallback succeeds ->
+  // backend:failed + backend:fallback with fromTier/toTier. The webgpu
+  // generator HANGS (fake-transformers 'hang' mode, read at GENERATION time)
+  // with a short stallTimeoutMs so generation throws INSIDE chatWithFallback's
+  // try block — a pipeline-creation failure would escape before the catch and
+  // fire nothing. The fetch stub flips __fakeGen back to 'normal' at the
+  // /api/tags probe that runs between the primary failure and the ollama
+  // fallback, so the cached generator completes for the fallback attempt
+  // (otherwise it would stall again and no backend:fallback could fire).
+  const markC = fired.length
+  globalThis.__fakeGen = { mode: 'hang', interrupted: false }
+  backend.configure({ transformersUrl: './tests/fixtures/fake-transformers.mjs' })
+  globalThis.fetch = (url) => {
+    if (url.includes('/api/tags')) {
+      globalThis.__fakeGen = { mode: 'normal' } // primary failed; fallback may now run normally
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ models: [{ name: 'm' }] }), text: () => Promise.resolve('') })
+    }
+    if (url.includes('/api/chat')) {
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ message: { content: 'ollama reply' }, model: 'm' }), text: () => Promise.resolve('') })
+    }
+    return Promise.resolve({ ok: false, status: 404, text: () => Promise.resolve('') })
+  }
+  const resultC = await backend.chatWithFallback('webgpu', { messages: [{ role: 'user', content: 'hi' }], model: 'm', timeoutMs: 1000, stallTimeoutMs: 80 })
+  globalThis.__fakeGen = { mode: 'normal' }
+  if (!resultC || resultC.content !== 'ollama reply') {
+    console.error('FAIL (c): expected ollama fallback reply, got:', JSON.stringify(resultC))
+    process.exit(1)
+  }
+  const cFailed = fired.slice(markC).filter(f => f.event === 'backend:failed')
+  if (cFailed.length === 0) {
+    console.error('FAIL (c): backend:failed did not fire when primary tier failed')
+    process.exit(1)
+  }
+  if (!cFailed.some(f => f.data && f.data.tier === 'webgpu')) {
+    console.error('FAIL (c): backend:failed does not name the failing tier:', JSON.stringify(cFailed.map(f => f.data.tier)))
+    process.exit(1)
+  }
+  const cFallback = fired.slice(markC).find(f => f.event === 'backend:fallback')
+  if (!cFallback || !cFallback.data || cFallback.data.fromTier !== 'webgpu' || cFallback.data.toTier !== 'ollama') {
+    console.error('FAIL (c): expected backend:fallback webgpu->ollama, got:', JSON.stringify(cFallback && cFallback.data))
+    process.exit(1)
+  }
+
+  // (c2) inference:token: BYOK SSE stream with two content tokens -> the
+  // token collector sees one event per emitted token (chatByokStream is the
+  // emit site; Section 8's stub idiom).
+  const markC2 = fired.length
+  const encoder = new TextEncoder()
+  const byokStream = new ReadableStream({
+    start(controller) {
+      controller.enqueue(encoder.encode('data: ' + JSON.stringify({ choices: [{ delta: { content: 'He' } }] }) + '\n'))
+      controller.enqueue(encoder.encode('data: ' + JSON.stringify({ choices: [{ delta: { content: 'llo' } }] }) + '\n'))
+      controller.enqueue(encoder.encode('data: [DONE]\n'))
+      controller.close()
+    },
+  })
+  globalThis.fetch = () => Promise.resolve({ ok: true, status: 200, body: byokStream, text: () => Promise.resolve('') })
+  const byokTokens = []
+  const resultC2 = await backend.chatByokStream({
+    messages: [{ role: 'user', content: 'hi' }],
+    byok: { provider: 'groq', apiKey: 'test-key' },
+    onToken: (t) => byokTokens.push(t),
+  })
+  if (!resultC2 || resultC2.content !== 'Hello' || byokTokens.length !== 2) {
+    console.error('FAIL (c2): BYOK streaming behavior changed:', JSON.stringify(resultC2), JSON.stringify(byokTokens))
+    process.exit(1)
+  }
+  const tokenEvents = fired.slice(markC2).filter(f => f.event === 'inference:token')
+  if (tokenEvents.length !== 2) {
+    console.error('FAIL (c2): expected 2 inference:token events, got:', tokenEvents.length)
+    process.exit(1)
+  }
+  const tokenValues = tokenEvents.map(f => f.data && f.data.token)
+  if (JSON.stringify(tokenValues) !== JSON.stringify(['He', 'llo'])) {
+    console.error('FAIL (c2): inference:token payloads wrong:', JSON.stringify(tokenValues))
+    process.exit(1)
+  }
+
+  // (d) Throwing-listener isolation: a host listener that throws must never
+  // propagate out of emit() or stop other collectors / the chat call.
+  const markD = fired.length
+  const boom = () => { throw new Error('host listener boom') }
+  events.on('inference:completed', boom)
+  globalThis.fetch = (url) => {
+    if (url.includes('/api/tags')) {
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ models: [{ name: 'm' }] }), text: () => Promise.resolve('') })
+    }
+    if (url.includes('/api/chat')) {
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ message: { content: 'ollama reply' }, model: 'm' }), text: () => Promise.resolve('') })
+    }
+    return Promise.resolve({ ok: false, status: 404, text: () => Promise.resolve('') })
+  }
+  let dResult = null
+  try {
+    dResult = await backend.chatWithFallback('ollama', { messages: [{ role: 'user', content: 'hi' }], model: 'm' })
+  } catch (err) {
+    console.error('FAIL (d): throwing listener propagated out of chatWithFallback:', err.message)
+    process.exit(1)
+  } finally {
+    events.off('inference:completed', boom)
+  }
+  if (!dResult || dResult.content !== 'ollama reply') {
+    console.error('FAIL (d): chatWithFallback result corrupted by throwing listener:', JSON.stringify(dResult))
+    process.exit(1)
+  }
+  const dCompleted = fired.slice(markD).filter(f => f.event === 'inference:completed')
+  if (dCompleted.length === 0) {
+    console.error('FAIL (d): other collectors stopped firing after the throwing listener')
+    process.exit(1)
+  }
+  const dNames = fired.slice(markD).map(f => f.event)
+  if (!dNames.includes('tier:selected') || !dNames.includes('inference:started')) {
+    console.error('FAIL (d): expected lifecycle events still fired alongside the boom:', JSON.stringify(dNames))
+    process.exit(1)
+  }
+
+  // (e) Debug-mode format: captured console.log lines start with '[jsai]'.
+  const origLog = console.log
+  const captured = []
+  try {
+    if (getDebugMode() !== false) {
+      console.error('FAIL (e): expected default debugMode false, got:', getDebugMode())
+      process.exit(1)
+    }
+    setDebugMode(true)
+    if (getDebugMode() !== true) {
+      console.error('FAIL (e): setDebugMode(true) not reflected by getDebugMode()')
+      process.exit(1)
+    }
+    console.log = (...args) => { captured.push(args.map(String).join(' ')) }
+    globalThis.fetch = (url) => {
+      if (url.includes('/api/tags')) {
+        return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ models: [{ name: 'm' }] }), text: () => Promise.resolve('') })
+      }
+      if (url.includes('/api/chat')) {
+        return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ message: { content: 'ollama reply' }, model: 'm' }), text: () => Promise.resolve('') })
+      }
+      return Promise.resolve({ ok: false, status: 404, text: () => Promise.resolve('') })
+    }
+    const resultE = await backend.chatWithFallback('ollama', { messages: [{ role: 'user', content: 'hi' }], model: 'm' })
+    console.log = origLog
+    if (!resultE || resultE.content !== 'ollama reply') {
+      console.error('FAIL (e): debug-mode run did not complete:', JSON.stringify(resultE))
+      process.exit(1)
+    }
+    if (captured.length === 0) {
+      console.error('FAIL (e): debug mode captured no console.log lines')
+      process.exit(1)
+    }
+    for (const line of captured) {
+      if (!line.startsWith('[jsai]')) {
+        console.error('FAIL (e): captured line missing [jsai] prefix:', line)
+        process.exit(1)
+      }
+    }
+    if (!captured.some(l => l.includes('inference:completed'))) {
+      console.error('FAIL (e): no captured inference:completed debug line:', JSON.stringify(captured))
+      process.exit(1)
+    }
+    if (captured.some(l => l.includes('hi') && l.includes('messages'))) {
+      console.error('FAIL (e): PRIVACY violation — debug capture must not dump user content')
+      process.exit(1)
+    }
+    setDebugMode(false)
+    if (getDebugMode() !== false) {
+      console.error('FAIL (e): setDebugMode(false) not reflected by getDebugMode()')
+      process.exit(1)
+    }
+  } finally {
+    console.log = origLog
+    setDebugMode(false)
+  }
+
+  console.log('Section 11 OK')
+  process.exit(0)
+} catch (err) {
+  console.error('FAIL:', err.message)
+  process.exit(1)
+} finally {
+  for (const [event, cb] of collectors) events.off(event, cb)
+  globalThis.fetch = origFetch
+}
+"
+
 echo "All sections passed."
+

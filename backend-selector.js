@@ -19,6 +19,11 @@
 // expensive and must not be probed at runtime the way availability is.
 
 import { chatOllama, chatOllamaStream, listOllamaModels, ollamaTools as toOpenAiTools, DEFAULT_OLLAMA_URL } from './ollama-client.js'
+// events.js is a zero-dependency leaf module (imports nothing), so this import
+// can never create a cycle. Every emit site below is purely additive: the
+// emitter wraps EACH listener call in its own try/catch, so a throwing host
+// listener can never propagate out of emit() or change control flow here.
+import { events } from './events.js'
 
 // Call configure() once, before any other export, to namespace localStorage
 // per host app and/or pick a different default WebGPU model. Optional —
@@ -189,17 +194,29 @@ export async function detectOllama(baseUrl = DEFAULT_OLLAMA_URL) {
 }
 
 export async function detectBackends(ollamaUrl) {
+  events.emit('backend:detection-started')
   const [webgpu, ollama] = await Promise.all([detectWebgpu(), detectOllama(ollamaUrl)])
+  // Payload carries exactly the detection summary detectBackends really
+  // returns — no extra fields invented (BYO-key availability is never
+  // probed by detection, so nothing byok-shaped is emitted here).
+  events.emit('backend:detected', { webgpu, ollama })
   return { webgpu, ollama }
 }
 
 // Auto-pick the best available tier per the cascade order. BYO key is
 // never auto-picked — it requires the user to have already entered one.
+//
+// Emits 'tier:selected' with the chosen tier — this is the one place in the
+// module where the auto-selected tier is known (PLAN-8 UNIT 2). When a caller
+// picks a tier explicitly, chatWithFallback emits 'tier:selected' for the
+// requested tier at its entry instead (see there).
 export function pickTier(detection, settings) {
-  if (detection.webgpu.available) return 'webgpu'
-  if (detection.ollama.available) return 'ollama'
-  if (settings?.byok?.apiKey) return 'byok'
-  return null
+  let tier = null
+  if (detection.webgpu.available) tier = 'webgpu'
+  else if (detection.ollama.available) tier = 'ollama'
+  else if (settings?.byok?.apiKey) tier = 'byok'
+  if (tier) events.emit('tier:selected', { tier })
+  return tier
 }
 
 // ---- WebGPU adapter -----------------------------------------------------
@@ -247,15 +264,24 @@ async function loadWebgpuGenerator(onProgress) {
       continue
     }
     try {
+      // UNIT 3 (PLAN-8): announce the pipeline attempt before it starts —
+      // 'device' here is the device REQUESTED for this attempt ('webgpu').
+      events.emit('model:loading', { modelId, dtype, device: 'webgpu' })
       webgpuGenerator = await pipeline('text-generation', modelId, { dtype, device: 'webgpu', progress_callback: onProgress })
       webgpuActualDevice = 'webgpu'
+      // webgpuActualDevice records which device ACTUALLY initialized (#19
+      // observability): a 'webgpu' request that genuinely ran on wasm is a
+      // silent failure mode worth surfacing, so both fields travel.
+      events.emit('model:loaded', { modelId, dtype, device: 'webgpu', actualDevice: webgpuActualDevice })
       return webgpuGenerator
     } catch (webgpuError) {
       errors.push(`webgpu pipeline failed for ${modelId} (dtype ${dtype}): ${formatOnnxError(webgpuError, modelId, dtype)}`)
       try {
         // Adapter probed available but device init still failed (driver-level) — fall back once, same as before.
+        events.emit('model:loading', { modelId, dtype, device: 'wasm' })
         webgpuGenerator = await pipeline('text-generation', modelId, { dtype, device: 'wasm', progress_callback: onProgress })
         webgpuActualDevice = 'wasm'
+        events.emit('model:loaded', { modelId, dtype, device: 'wasm', actualDevice: webgpuActualDevice })
         return webgpuGenerator
       } catch (wasmError) {
         errors.push(`wasm pipeline failed for ${modelId} (dtype ${dtype}): ${formatOnnxError(wasmError, modelId, dtype)}`)
@@ -489,6 +515,9 @@ export async function chatByokStream({ messages, tools, maxTokens = 60, byok, ti
     const content = delta?.content
     if (typeof content === 'string' && content.length > 0) {
       if (typeof onToken === 'function') onToken(content)
+      // UNIT 2 (PLAN-8): observability only — the token is emitted for host
+      // logging/analytics; the onToken call above is the behavior path.
+      events.emit('inference:token', { token: content })
       fullContent += content
     }
   }
@@ -581,9 +610,28 @@ export async function chat(tier, args) {
 // fallbacks are exhausted; its return value is returned as-is. Defaults to
 // null, so existing two-arg calls are unaffected.
 export async function chatWithFallback(tier, args = {}, fallbackFn = null) {
+  // UNIT 2 (PLAN-8): this is the site where the requested tier is known —
+  // 'resolveBackend()' does not exist under that name; the tier arrives as
+  // chatWithFallback's first argument (auto-picked tiers come from
+  // pickTier(), which emits its own 'tier:selected' when it chooses).
+  events.emit('tier:selected', { tier })
+  // PRIVACY: emit messageCount ONLY — never the messages array. Debug-mode
+  // console logging must not dump user content to the console.
+  events.emit('inference:started', { tier, messageCount: args.messages?.length ?? 0 })
+  const startedAt = Date.now()
   try {
-    return await chat(tier, args)
+    const result = await chat(tier, args)
+    // tokenCount when cheaply available: adapters report promptTokens/
+    // outputTokens from the backend response (WebGPU streaming reports 0/0 —
+    // its generator exposes no usage data; the field is still emitted so
+    // hosts can rely on the shape). content token-count would be a proxy,
+    // not a real token count, so usage fields win where present.
+    const tokenCount = (result?.promptTokens ?? 0) + (result?.outputTokens ?? 0)
+    events.emit('inference:completed', { durationMs: Date.now() - startedAt, tokenCount })
+    return result
   } catch (primaryError) {
+    // Every tier that fails on the way out is reported individually.
+    events.emit('backend:failed', { tier, error: primaryError })
     const settings = loadSettings()
     const ollamaUrl = settings?.ollama?.url || DEFAULT_OLLAMA_URL
     const detection = await detectOllama(ollamaUrl)
@@ -591,9 +639,12 @@ export async function chatWithFallback(tier, args = {}, fallbackFn = null) {
       const model = args.model || settings?.ollama?.model // caller's explicit model wins over saved settings
       try {
         const result = await chatOllamaAdapter({ ...args, model, ollamaUrl })
+        events.emit('backend:fallback', { reason: 'primary tier failed', fromTier: tier, toTier: 'ollama' })
         result._fallbackFrom = tier
+        events.emit('inference:completed', { durationMs: Date.now() - startedAt, tokenCount: (result?.promptTokens ?? 0) + (result?.outputTokens ?? 0) })
         return result
       } catch (fallbackError) {
+        events.emit('backend:failed', { tier: 'ollama', error: fallbackError })
         primaryError._fallbackError = fallbackError
         throw primaryError
       }
@@ -602,14 +653,28 @@ export async function chatWithFallback(tier, args = {}, fallbackFn = null) {
     if (byok?.apiKey) {
       try {
         const result = await chatByok({ ...args, byok })
+        events.emit('backend:fallback', { reason: 'primary tier failed', fromTier: tier, toTier: 'byok' })
         result._fallbackFrom = tier
+        events.emit('inference:completed', { durationMs: Date.now() - startedAt, tokenCount: (result?.promptTokens ?? 0) + (result?.outputTokens ?? 0) })
         return result
       } catch (fallbackError) {
+        events.emit('backend:failed', { tier: 'byok', error: fallbackError })
         primaryError._fallbackError = fallbackError
         throw primaryError
       }
     }
-    if (fallbackFn) return await fallbackFn(args)
+    if (fallbackFn) {
+      // Host-supplied last resort: falls through to a non-built-in tier, so
+      // no 'backend:fallback' is emitted for it (fromTier/toTier name tiers;
+      // fallbackFn is not a tier).
+      const result = await fallbackFn(args)
+      events.emit('inference:completed', { durationMs: Date.now() - startedAt })
+      return result
+    }
+    // The whole call threw — every path above rethrows the primary error
+    // after recording its backend:failed, so this is the single exit that
+    // means "inference failed".
+    events.emit('inference:failed', { error: primaryError, tier })
     throw primaryError
   }
 }
