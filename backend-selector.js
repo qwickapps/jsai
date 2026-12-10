@@ -253,7 +253,7 @@ async function chatWebgpu({ messages, maxTokens = 60, onProgress, timeoutMs = 60
 // ---- Ollama adapter -----------------------------------------------------
 // Thin pass-through to the existing, already-tested ollama-client.js.
 
-async function chatOllamaAdapter({ messages, tools, format, maxTokens = 60, model, ollamaUrl }) {
+async function chatOllamaAdapter({ messages, tools, format, maxTokens = 60, model, ollamaUrl, timeoutMs }) {
   if (!model) throw new Error('No Ollama model selected')
   return chatOllama(ollamaUrl || DEFAULT_OLLAMA_URL, {
     model,
@@ -262,6 +262,7 @@ async function chatOllamaAdapter({ messages, tools, format, maxTokens = 60, mode
     format,
     options: { num_predict: maxTokens },
     keepAlive: '10m',
+    timeoutMs,
   })
 }
 
@@ -271,23 +272,34 @@ async function chatOllamaAdapter({ messages, tools, format, maxTokens = 60, mode
 // relies on for direct-agent failures, and it's a real, measured data
 // point per the project's own methodology, not a hidden gap.
 
-async function chatByok({ messages, tools, maxTokens = 60, byok }) {
+async function chatByok({ messages, tools, maxTokens = 60, byok, timeoutMs = 60000 }) {
   if (!byok?.apiKey) throw new Error('No API key configured for the selected provider')
   const provider = BYOK_PROVIDERS[byok.provider] || { baseUrl: byok.baseUrl }
   const baseUrl = byok.baseUrl || provider.baseUrl
   const model = byok.model || provider.defaultModel
   const started = performance.now()
-  const res = await fetch(`${baseUrl.replace(/\/+$/, '')}/chat/completions`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${byok.apiKey}` },
-    body: JSON.stringify({
-      model,
-      messages,
-      max_tokens: maxTokens,
-      temperature: 0,
-      tools: tools?.length ? toOpenAiTools(tools) : undefined,
-    }),
-  })
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), timeoutMs)
+  let res
+  try {
+    res = await fetch(`${baseUrl.replace(/\/+$/, '')}/chat/completions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${byok.apiKey}` },
+      signal: controller.signal,
+      body: JSON.stringify({
+        model,
+        messages,
+        max_tokens: maxTokens,
+        temperature: 0,
+        tools: tools?.length ? toOpenAiTools(tools) : undefined,
+      }),
+    })
+  } catch (error) {
+    if (error.name === 'AbortError') throw new Error(`BYOK chat/completions to ${provider.label || byok.provider} timed out after ${timeoutMs}ms`)
+    throw error
+  } finally {
+    clearTimeout(timer)
+  }
   if (!res.ok) {
     const detail = await res.text().catch(() => '')
     throw new Error(`${provider.label || byok.provider} chat/completions -> HTTP ${res.status}${detail ? `: ${detail.slice(0, 200)}` : ''}`)
