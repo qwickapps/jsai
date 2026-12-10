@@ -115,12 +115,15 @@ request must be observable, at runtime, by the calling app — not which tier th
 WASM inside the inference library (as happened, unverifiably, in this project's own code),
 the resolver must surface that fallback as a real signal the host app can read and act on
 (log it, show it, downgrade the UX, whatever) — not swallow it the way this library's own
-`chatWebgpu`/`loadWebgpuGenerator` currently does (tracked as an open TODO). Without this, a
-developer using the library ships an app that silently runs 100x slower than intended, with
-no signal anywhere that it happened, and neither they nor their users will ever know why it
-feels wrong. If we could not tell WebGPU from WASM in our own single-purpose instrumented
-app, a general-purpose library's callers will not be able to either, unless the library
-makes it a first-class, unavoidable-to-ignore output of every call.
+`chatWebgpu`/`loadWebgpuGenerator` used to do. That signal is now implemented:
+`chat('webgpu', ...)`'s result includes `device: 'webgpu' | 'wasm'`, and a hung
+generation is stopped — not abandoned — under `timeoutMs`/`stallTimeoutMs` budgets.
+Without this, a developer using the library ships an app that silently runs 100x slower
+than intended, with no signal anywhere that it happened, and neither they nor their users
+will ever know why it feels wrong. If we could not tell WebGPU from WASM in our own
+single-purpose instrumented app, a general-purpose library's callers will not be able to
+either, unless the library makes it a first-class, unavoidable-to-ignore output of every
+call.
 
 ## The distinction that changes the design
 

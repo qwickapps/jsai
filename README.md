@@ -32,7 +32,38 @@ const response = await backend.chat(tier, {
 ```
 
 See `backend-selector.js` for the full API: `detectWebgpu`, `detectOllama`,
-`detectBackends`, `pickTier`, `chat`, `loadSettings`/`saveSettings`, `BYOK_PROVIDERS`.
+`detectBackends`, `pickTier`, `chat`, `chatWithFallback`, `loadSettings`/`saveSettings`,
+`BYOK_PROVIDERS`.
+
+## Fallback and WebGPU timeout options
+
+When the selected tier fails, `chatWithFallback(tier, args)` retries through the
+cascade instead of throwing: Ollama if `detectOllama()` says it's reachable, then
+BYOK if a key exists. A successful fallback result carries `_fallbackFrom: tier`;
+if the fallback itself fails, the original error is rethrown with `_fallbackError`
+attached (only after the fallback call has settled — never on a pending Promise).
+Credentials come from `saveSettings()`'s shape below; a model or `byok` passed
+explicitly in `args` wins over the saved one.
+
+```js
+backend.saveSettings({
+  ollama: { url: 'http://127.0.0.1:11434', model: 'llama3.2' },
+  byok: { provider: 'groq', apiKey: '***', model: 'llama-3.1-8b-instant', baseUrl: 'https://api.groq.com/openai/v1' },
+})
+
+// Same args as chat(): caller's explicit model/byok win over the saved settings.
+const response = await backend.chatWithFallback('webgpu', {
+  messages: [{ role: 'user', content: 'hello' }],
+  model: 'qwen2.5:3b', // overrides settings.ollama.model for the Ollama fallback
+})
+```
+
+`chat('webgpu', ...)` additionally accepts `timeoutMs` (default 60000) and
+`stallTimeoutMs` (default 20000): a hung generation is stopped — not abandoned —
+through transformers.js's `InterruptableStoppingCriteria` and rejects within the
+budget (`WebGPU generation timed out after …` / `stalled after …`). This requires a
+transformers.js 3.x bundle in `vendor/`; an older one without
+`InterruptableStoppingCriteria` exported fails loudly before any generation.
 
 ## Design principles (see docs/ for the reasoning)
 
@@ -78,10 +109,13 @@ problem, and no `OLLAMA_ORIGINS` setting fixes it.** Verified directly, not assu
 public deployment of an app using this library should present the WebGPU or BYOK tier as
 the real options and either hide the Ollama tier or clearly label it "local dev only."
 
-This library does not currently detect PNA-vs-plain-CORS as a distinct failure reason in
-`detectOllama()`'s `reason` string (both surface as a generic "unreachable" message) —
-worth doing, since it would let a host app explain the *right* fix to a user instead of a
-generic "check Ollama is running."
+`detectOllama()` now carries a heuristic `isLikelyPNA` field on its result: `true` means
+the calling page is non-local, the Ollama target is a loopback address, and the failure
+was a network-level `TypeError` — the signature a PNA block produces. The honest caveat:
+from here a PNA block and "Ollama simply not running" are indistinguishable — both look
+identical to this code — so the field flags the situation, it does not prove a block.
+HTTP-status errors and request timeouts are never flagged (they carry no `TypeError`
+cause).
 
 ## Consumers
 

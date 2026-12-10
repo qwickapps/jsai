@@ -43,6 +43,7 @@ export function configure({ namespace, webgpuModel, transformersUrl, modelPath }
 }
 
 let webgpuGenerator = null // lazily loaded transformers.js pipeline
+let webgpuModule = null // the vendored transformers.js module namespace — one cached dynamic import, shared with chatWebgpu
 
 // ---- settings (tier choice + BYO key) -------------------------------
 // localStorage only. A BYO key never leaves the browser except to the
@@ -84,19 +85,55 @@ export async function detectWebgpu() {
   }
 }
 
+// A hostname counts as "local" when it is a loopback address (or a
+// subdomain of .localhost, which browsers resolve to loopback). Used by
+// detectOllama to decide whether the page itself is on the same machine
+// as the Ollama target.
+function isLocalhost(hostname) {
+  return hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '0.0.0.0' || hostname === '::1' || hostname.endsWith('.localhost')
+}
+
 // If the calling page is not served from localhost/a private-network address,
-// this will always fail with a generic "unreachable" reason — Chrome's
-// Private Network Access policy blocks the request before Ollama is ever
-// asked, and Ollama's server does not implement the preflight response that
-// would allow it. No OLLAMA_ORIGINS setting fixes this. See README "Known
-// limitation: the Ollama tier cannot work from a hosted (non-local) page".
+// a fetch to a loopback Ollama URL can fail for two reasons that look
+// identical from here: Chrome's Private Network Access policy blocking the
+// request before Ollama is ever asked (Ollama's server does not implement
+// the preflight response that would allow it; no OLLAMA_ORIGINS setting
+// fixes this), or Ollama simply not running on the target machine. Both
+// surface as a network-level TypeError wrapped by ollama-client.js. The
+// isLikelyPNA field on the detection result is a heuristic for exactly
+// that combination — it flags the situation, it does NOT prove a PNA
+// block: from a non-local page, "PNA blocked" and "Ollama down" cannot be
+// told apart. HTTP-status errors and the request-timeout path are never
+// flagged (they carry no TypeError cause). See README "Known limitation".
 export async function detectOllama(baseUrl = DEFAULT_OLLAMA_URL) {
   try {
     const models = await listOllamaModels(baseUrl)
-    if (!models.length) return { available: false, reason: 'Ollama reachable but has no installed models', models: [] }
-    return { available: true, reason: `Ollama reachable, ${models.length} model(s) installed`, models }
+    if (!models.length) return { available: false, reason: 'Ollama reachable but has no installed models', models: [], isLikelyPNA: false }
+    return { available: true, reason: `Ollama reachable, ${models.length} model(s) installed`, models, isLikelyPNA: false }
   } catch (error) {
-    return { available: false, reason: `Ollama unreachable at ${baseUrl}: ${error.message}`, models: [] }
+    // Tests fake the browser with only window.location.href set, so derive
+    // the page hostname by parsing the href (identical to location.hostname
+    // in real browsers) instead of reading location.hostname directly.
+    let pageIsLocal = false
+    try {
+      pageIsLocal = isLocalhost(new URL(window.location.href).hostname)
+    } catch (_) {
+      pageIsLocal = false
+    }
+    let targetIsLoopback = false
+    try {
+      targetIsLoopback = isLocalhost(new URL(baseUrl).hostname)
+    } catch (_) {
+      targetIsLoopback = false
+    }
+    // ollama-client.js only attaches a .cause for network-level failures
+    // (the original TypeError); HTTP-status errors and timeouts have none.
+    const isNetworkError = error?.details?.cause instanceof TypeError
+    const isLikelyPNA = !pageIsLocal && targetIsLoopback && isNetworkError
+    const reason = isLikelyPNA
+      ? `Ollama unreachable at ${baseUrl}: cannot tell apart from here whether this is a Private Network Access block or Ollama simply not running — both look identical to this code (see README)`
+      : `Ollama unreachable at ${baseUrl}: ${error.message}`
+    return { available: false, reason, models: [], isLikelyPNA }
   }
 }
 
@@ -118,9 +155,20 @@ export function pickTier(detection, settings) {
 
 let webgpuActualDevice = null // 'webgpu' or 'wasm' — which one actually initialized, not which was requested
 
+// Resolve the vendored transformers.js URL against the host page's href —
+// this module may be loaded cross-origin (e.g. from a CDN), so a plain
+// relative path would resolve against the wrong origin.
+function transformersModuleUrl() {
+  return new URL(TRANSFORMERS_URL, window.location.href).href
+}
+
 async function loadWebgpuGenerator(onProgress) {
   if (webgpuGenerator) return webgpuGenerator
-  const { pipeline, env } = await import(new URL(TRANSFORMERS_URL, window.location.href).href)
+  // Exactly one dynamic import of the vendored bundle; the whole module
+  // namespace is cached so chatWebgpu can reuse InterruptableStoppingCriteria
+  // from it instead of fetching the bundle a second time.
+  const mod = (webgpuModule = await import(transformersModuleUrl()))
+  const { pipeline, env } = mod
   env.allowRemoteModels = false
   env.allowLocalModels = true
   env.localModelPath = new URL(MODEL_PATH, window.location.href).href
@@ -135,23 +183,70 @@ async function loadWebgpuGenerator(onProgress) {
   return webgpuGenerator
 }
 
-async function chatWebgpu({ messages, maxTokens = 60, onProgress }) {
+// Generation runs through transformers.js v3's streamer contract: the
+// generator calls streamer.put(all_input_ids) once first (the prompt —
+// must be discarded, not appended), then puts each generated token, then
+// streamer.end(). A hang is stopped — not abandoned — via
+// InterruptableStoppingCriteria: its _call returns once interrupted, so
+// the generation loop breaks and the awaited generator call actually
+// resolves. Both timers are cleared on every exit path.
+async function chatWebgpu({ messages, maxTokens = 60, onProgress, timeoutMs = 60000, stallTimeoutMs = 20000 }) {
   const generator = await loadWebgpuGenerator(onProgress)
+  // The vendored bundle comes from the host app; an older one without
+  // InterruptableStoppingCriteria means no timeout support at all — fail
+  // loudly before any generation rather than silently hang.
+  if (!webgpuModule || typeof webgpuModule.InterruptableStoppingCriteria !== 'function') {
+    throw new Error('vendored transformers bundle does not export InterruptableStoppingCriteria — timeout support requires a transformers.js 3.x bundle')
+  }
+  const stopping = new webgpuModule.InterruptableStoppingCriteria()
+  let sawPromptPut = false
+  let text = ''
+  let lastActivityAt = Date.now()
+  let stopReason = null
+  const streamer = {
+    put(tokenIdsOrText) {
+      // The first put() is always the prompt (v3 contract) — discard it.
+      if (!sawPromptPut) {
+        sawPromptPut = true
+        return
+      }
+      lastActivityAt = Date.now()
+      text += typeof tokenIdsOrText === 'string' ? tokenIdsOrText : ''
+    },
+    end() {},
+  }
+  const stallInterval = setInterval(() => {
+    if (Date.now() - lastActivityAt > stallTimeoutMs) {
+      stopReason = 'stalled'
+      stopping.interrupt()
+      clearInterval(stallInterval)
+    }
+  }, Math.min(stallTimeoutMs, 250))
+  const overallTimer = setTimeout(() => {
+    stopReason = 'timed out'
+    stopping.interrupt()
+  }, timeoutMs)
   const started = performance.now()
-  const out = await generator(messages, { max_new_tokens: maxTokens, do_sample: false })
-  return {
-    content: out[0].generated_text.at(-1).content,
-    thinking: '',
-    toolCalls: [],
-    totalDurationMs: Math.round(performance.now() - started),
-    loadDurationMs: 0,
-    promptTokens: 0,
-    outputTokens: 0,
-    // Design requirement from docs/availability-vs-capability.md: which
-    // backend actually executed must be observable, not just which tier
-    // was selected. 'webgpu' requested but genuinely got 'wasm' (~100x
-    // slower) is a real, silent-until-now failure mode this surfaces.
-    device: webgpuActualDevice,
+  try {
+    const out = await generator(messages, { max_new_tokens: maxTokens, do_sample: false, streamer, stopping_criteria: stopping })
+    if (stopReason) throw new Error(`WebGPU generation ${stopReason} after ${stopReason === 'stalled' ? stallTimeoutMs : timeoutMs}ms`)
+    return {
+      content: out[0].generated_text.at(-1).content,
+      thinking: '',
+      toolCalls: [],
+      totalDurationMs: Math.round(performance.now() - started),
+      loadDurationMs: 0,
+      promptTokens: 0,
+      outputTokens: 0,
+      // Design requirement from docs/availability-vs-capability.md: which
+      // backend actually executed must be observable, not just which tier
+      // was selected. 'webgpu' requested but genuinely got 'wasm' (~100x
+      // slower) is a real, silent-until-now failure mode this surfaces.
+      device: webgpuActualDevice,
+    }
+  } finally {
+    clearInterval(stallInterval)
+    clearTimeout(overallTimer)
   }
 }
 
@@ -217,4 +312,38 @@ export async function chat(tier, args) {
   if (tier === 'ollama') return chatOllamaAdapter(args)
   if (tier === 'byok') return chatByok(args)
   throw new Error(`Unknown or unavailable backend tier: ${tier}`)
+}
+
+// Settings shape: { ollama?: { url, model }, byok?: { provider, apiKey, model, baseUrl } }
+export async function chatWithFallback(tier, args = {}) {
+  try {
+    return await chat(tier, args)
+  } catch (primaryError) {
+    const settings = loadSettings()
+    const ollamaUrl = settings?.ollama?.url || DEFAULT_OLLAMA_URL
+    const detection = await detectOllama(ollamaUrl)
+    if (detection.available) {
+      const model = args.model || settings?.ollama?.model // caller's explicit model wins over saved settings
+      try {
+        const result = await chatOllamaAdapter({ ...args, model, ollamaUrl })
+        result._fallbackFrom = tier
+        return result
+      } catch (fallbackError) {
+        primaryError._fallbackError = fallbackError
+        throw primaryError
+      }
+    }
+    const byok = (args.byok?.apiKey ? args.byok : settings?.byok) // caller's explicit byok wins
+    if (byok?.apiKey) {
+      try {
+        const result = await chatByok({ ...args, byok })
+        result._fallbackFrom = tier
+        return result
+      } catch (fallbackError) {
+        primaryError._fallbackError = fallbackError
+        throw primaryError
+      }
+    }
+    throw primaryError
+  }
 }
