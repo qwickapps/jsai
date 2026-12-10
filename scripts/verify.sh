@@ -674,7 +674,7 @@ function collect(event) {
   events.on(event, cb)
   return cb
 }
-const EVENT_NAMES = ['backend:detection-started', 'backend:detected', 'tier:selected', 'inference:started', 'inference:completed', 'backend:failed', 'backend:fallback', 'inference:token']
+const EVENT_NAMES = ['backend:detection-started', 'backend:detected', 'tier:selected', 'inference:started', 'inference:completed', 'backend:failed', 'backend:fallback', 'inference:token', 'inference:failed']
 for (const name of EVENT_NAMES) collect(name)
 
 const origFetch = globalThis.fetch
@@ -750,11 +750,11 @@ try {
   // backend:failed + backend:fallback with fromTier/toTier. The webgpu
   // generator HANGS (fake-transformers 'hang' mode, read at GENERATION time)
   // with a short stallTimeoutMs so generation throws INSIDE chatWithFallback's
-  // try block — a pipeline-creation failure would escape before the catch and
-  // fire nothing. The fetch stub flips __fakeGen back to 'normal' at the
+  // try block. The fetch stub flips __fakeGen back to 'normal' at the
   // /api/tags probe that runs between the primary failure and the ollama
   // fallback, so the cached generator completes for the fallback attempt
   // (otherwise it would stall again and no backend:fallback could fire).
+  // BOTH creation-time and generation-time failures now proven (see (c-fail)).
   const markC = fired.length
   globalThis.__fakeGen = { mode: 'hang', interrupted: false }
   backend.configure({ transformersUrl: './tests/fixtures/fake-transformers.mjs' })
@@ -788,6 +788,171 @@ try {
     console.error('FAIL (c): expected backend:fallback webgpu->ollama, got:', JSON.stringify(cFallback && cFallback.data))
     process.exit(1)
   }
+
+  // (c-fail) Pipeline-CREATION failure path: creation-time synchronous
+  // throw during pipeline() (via __fakeGen.failingModels) also emits
+  // backend:failed + backend:fallback, proving the per-tier catch handles
+  // both generation-time and creation-time failures identically.
+  // Use a fresh backend import with a new cache-busting suffix to avoid the
+  // cached generator from case (c).
+  const backendCFail = await import('./backend-selector.js?verify-11-cfail')
+  backendCFail.configure({ transformersUrl: './tests/fixtures/fake-transformers.mjs' })
+  const markCFail = fired.length
+  globalThis.__fakeGen = { mode: 'normal', failingModels: ['onnx-community/SmolLM2-135M-Instruct-ONNX'] }
+  globalThis.fetch = (url) => {
+    if (url.includes('/api/tags')) {
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ models: [{ name: 'llama3' }] }), text: () => Promise.resolve('') })
+    }
+    if (url.includes('/api/chat')) {
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ message: { content: 'ollama reply' }, model: 'llama3' }), text: () => Promise.resolve('') })
+    }
+    return Promise.resolve({ ok: false, status: 404, text: () => Promise.resolve('') })
+  }
+  const resultCFail = await backendCFail.chatWithFallback('webgpu', { messages: [{ role: 'user', content: 'hi' }], model: 'llama3' })
+  globalThis.__fakeGen = { mode: 'normal' }
+  if (!resultCFail || resultCFail.content !== 'ollama reply') {
+    console.error('FAIL (c-fail): expected ollama fallback reply on creation failure, got:', JSON.stringify(resultCFail))
+    process.exit(1)
+  }
+  const cFailFailed = fired.slice(markCFail).filter(f => f.event === 'backend:failed')
+  if (cFailFailed.length === 0) {
+    console.error('FAIL (c-fail): backend:failed did not fire when pipeline creation failed')
+    process.exit(1)
+  }
+  if (!cFailFailed.some(f => f.data && f.data.tier === 'webgpu')) {
+    console.error('FAIL (c-fail): backend:failed does not name the failing tier:', JSON.stringify(cFailFailed.map(f => f.data.tier)))
+    process.exit(1)
+  }
+  const cFailFallback = fired.slice(markCFail).find(f => f.event === 'backend:fallback')
+  if (!cFailFallback || !cFailFallback.data || cFailFallback.data.fromTier !== 'webgpu' || cFailFallback.data.toTier !== 'ollama') {
+    console.error('FAIL (c-fail): expected backend:fallback webgpu->ollama, got:', JSON.stringify(cFailFallback && cFailFallback.data))
+    process.exit(1)
+  }
+
+  console.log('  (c-fail) OK: creation-time pipeline failure emitted backend:failed{webgpu} + backend:fallback{webgpu->ollama}, resolved via ollama')
+
+  // (d-fallback-chain) Fallback chain continuation: webgpu fails → Ollama
+  // detection succeeds → Ollama chat fails → BYOK succeeds. Proves the cascade
+  // continues past Ollama fallback failure. Restoring Ollama's early-throw fails
+  // this probe.
+  const backendD = await import('./backend-selector.js?verify-11-d-fallback-chain')
+  backendD.configure({ transformersUrl: './tests/fixtures/fake-transformers.mjs' })
+  const markDChain = fired.length
+  globalThis.__fakeGen = { mode: 'normal', failingModels: ['onnx-community/SmolLM2-135M-Instruct-ONNX'] }
+  globalThis.localStorage = { getItem: () => null, setItem: () => {}, removeItem: () => {} }
+  const requestOrder = []
+  globalThis.fetch = (url) => {
+    if (url.includes('/api/tags')) {
+      requestOrder.push('/api/tags')
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ models: [{ name: 'llama3' }] }), text: () => Promise.resolve('') })
+    }
+    if (url.includes('/api/chat')) {
+      requestOrder.push('/api/chat')
+      return Promise.resolve({ ok: false, status: 500, text: () => Promise.resolve('ollama boom') })
+    }
+    if (url.includes('/chat/completions')) {
+      requestOrder.push('/byok')
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ choices: [{ message: { content: 'byok reply' }, finish_reason: 'stop' }], usage: { prompt_tokens: 5, completion_tokens: 10 } }), text: () => Promise.resolve('') })
+    }
+    return Promise.resolve({ ok: false, status: 404, text: () => Promise.resolve('') })
+  }
+  const resultD = await backendD.chatWithFallback('webgpu', {
+    messages: [{ role: 'user', content: 'hi' }],
+    model: 'llama3',
+    byok: { provider: 'openai', apiKey: '***', model: 'gpt-4o-mini', baseUrl: 'http://127.0.0.1:9' },
+  })
+  globalThis.__fakeGen = { mode: 'normal' }
+  if (!resultD || resultD.content !== 'byok reply' || resultD._fallbackFrom !== 'webgpu') {
+    console.error('FAIL (d-fallback-chain): expected BYOK reply after Ollama failure, got:', JSON.stringify(resultD))
+    process.exit(1)
+  }
+  const expectedOrder = ['/api/tags', '/api/chat', '/byok']
+  if (JSON.stringify(requestOrder) !== JSON.stringify(expectedOrder)) {
+    console.error('FAIL (d-fallback-chain): request order wrong:', JSON.stringify(requestOrder))
+    process.exit(1)
+  }
+  const dFailed = fired.slice(markDChain).filter(f => f.event === 'backend:failed')
+  const dFailedTiers = dFailed.map(f => f.data && f.data.tier)
+  if (!dFailedTiers.includes('webgpu') || !dFailedTiers.includes('ollama')) {
+    console.error('FAIL (d-fallback-chain): backend:failed missing webgpu or ollama:', JSON.stringify(dFailedTiers))
+    process.exit(1)
+  }
+  const dFallback = fired.slice(markDChain).find(f => f.event === 'backend:fallback')
+  if (!dFallback || !dFallback.data || dFallback.data.fromTier !== 'webgpu' || dFallback.data.toTier !== 'byok') {
+    console.error('FAIL (d-fallback-chain): expected backend:fallback webgpu->byok, got:', JSON.stringify(dFallback && dFallback.data))
+    process.exit(1)
+  }
+  const dCompletedChain = fired.slice(markDChain).filter(f => f.event === 'inference:completed')
+  if (dCompletedChain.length !== 1) {
+    console.error('FAIL (d-fallback-chain): expected exactly one inference:completed, got:', dCompletedChain.length)
+    process.exit(1)
+  }
+
+  console.log('  (d-fallback-chain) OK: webgpu->ollama fail->byok success proves cascade continuation')
+
+  // (d2-fallback-chain) Fallback chain continuation through BYOK failure:
+  // webgpu fails → Ollama fails → BYOK fails → fallbackFn succeeds. Proves the
+  // cascade continues past ALL built-in fallbacks to the host-supplied function.
+  // Restoring BYOK's early-throw (line 663) fails this probe.
+  const backendD2 = await import('./backend-selector.js?verify-11-d2-fallback-chain')
+  backendD2.configure({ transformersUrl: './tests/fixtures/fake-transformers.mjs' })
+  const markD2Chain = fired.length
+  globalThis.__fakeGen = { mode: 'normal', failingModels: ['onnx-community/SmolLM2-135M-Instruct-ONNX'] }
+  globalThis.localStorage = { getItem: () => null, setItem: () => {}, removeItem: () => {} }
+  const requestOrderD2 = []
+  globalThis.fetch = (url) => {
+    if (url.includes('/api/tags')) {
+      requestOrderD2.push('/api/tags')
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ models: [{ name: 'llama3' }] }), text: () => Promise.resolve('') })
+    }
+    if (url.includes('/api/chat')) {
+      requestOrderD2.push('/api/chat')
+      return Promise.resolve({ ok: false, status: 500, text: () => Promise.resolve('ollama boom') })
+    }
+    if (url.includes('/chat/completions')) {
+      requestOrderD2.push('/byok')
+      return Promise.resolve({ ok: false, status: 500, text: () => Promise.resolve('byok boom') })
+    }
+    return Promise.resolve({ ok: false, status: 404, text: () => Promise.resolve('') })
+  }
+  const hostResult = { content: 'host fallback reply', source: 'host' }
+  let fallbackFnCalls = 0
+  const resultD2 = await backendD2.chatWithFallback('webgpu', {
+    messages: [{ role: 'user', content: 'hi' }],
+    model: 'llama3',
+    byok: { provider: 'openai', apiKey: '***', model: 'gpt-4o-mini', baseUrl: 'http://127.0.0.1:9' },
+  }, async (args) => {
+    fallbackFnCalls++
+    return hostResult
+  })
+  globalThis.__fakeGen = { mode: 'normal' }
+  if (resultD2 !== hostResult || fallbackFnCalls !== 1) {
+    console.error('FAIL (d2-fallback-chain): expected host fallback result identity, got:', JSON.stringify(resultD2), 'calls:', fallbackFnCalls)
+    process.exit(1)
+  }
+  const expectedOrderD2 = ['/api/tags', '/api/chat', '/byok']
+  if (JSON.stringify(requestOrderD2) !== JSON.stringify(expectedOrderD2)) {
+    console.error('FAIL (d2-fallback-chain): request order wrong:', JSON.stringify(requestOrderD2))
+    process.exit(1)
+  }
+  const d2Failed = fired.slice(markD2Chain).filter(f => f.event === 'backend:failed')
+  const d2FailedTiers = d2Failed.map(f => f.data && f.data.tier)
+  if (!d2FailedTiers.includes('webgpu') || !d2FailedTiers.includes('ollama') || !d2FailedTiers.includes('byok')) {
+    console.error('FAIL (d2-fallback-chain): backend:failed missing webgpu, ollama, or byok:', JSON.stringify(d2FailedTiers))
+    process.exit(1)
+  }
+  const d2Completed = fired.slice(markD2Chain).filter(f => f.event === 'inference:completed')
+  if (d2Completed.length !== 1) {
+    console.error('FAIL (d2-fallback-chain): expected exactly one inference:completed, got:', d2Completed.length)
+    process.exit(1)
+  }
+  const d2FailedEvents = fired.slice(markD2Chain).filter(f => f.event === 'inference:failed')
+  if (d2FailedEvents.length !== 0) {
+    console.error('FAIL (d2-fallback-chain): expected no inference:failed when fallbackFn succeeds, got:', d2FailedEvents.length)
+    process.exit(1)
+  }
+
+  console.log('  (d2-fallback-chain) OK: webgpu->ollama->byok fail->fallbackFn success proves full cascade')
 
   // (c2) inference:token: BYOK SSE stream with two content tokens -> the
   // token collector sees one event per emitted token (chatByokStream is the
