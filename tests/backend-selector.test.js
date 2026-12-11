@@ -1460,3 +1460,315 @@ test('all tiers exhausted without fallbackFn: inference:failed fires exactly onc
     globalThis.localStorage = origSettings
   }
 })
+
+// ---------------------------------------------------------------------------
+// Issue #28 regression helpers + stall-recovery tests.
+// ---------------------------------------------------------------------------
+
+// Walk a full error chain: recursive `.cause` links plus `.details.cause`
+// (OllamaClientError wraps transport errors as details.cause, not .cause).
+// Cycle-safe and depth-capped so a malformed chain cannot hang the test.
+function collectErrorChain(err, seen = new Set(), depth = 0) {
+  const chain = []
+  if (err == null || typeof err !== 'object' || depth > 64 || seen.has(err)) return chain
+  seen.add(err)
+  chain.push(err)
+  for (const next of [err.cause, err.details?.cause]) {
+    if (next != null) chain.push(...collectErrorChain(next, seen, depth + 1))
+  }
+  return chain
+}
+
+const STACK_OVERFLOW_RE = /maximum call stack|call stack size exceeded|stack overflow|too much recursion/i
+
+// A stacked-fallback overflow bug can hide anywhere in the chain — a RangeError
+// wrapped inside OllamaClientError.details.cause passes a top-level-only check
+// unnoticed. Walk every link and reject any stack-overflow signature.
+function assertNoStackOverflowSignature(err, label) {
+  const chain = collectErrorChain(err)
+  assert.ok(chain.length >= 1, `${label}: expected a non-empty error chain`)
+  for (const node of chain) {
+    assert.ok(!(node instanceof RangeError),
+      `${label}: RangeError found in the error chain: ${node.message}`)
+    assert.ok(!STACK_OVERFLOW_RE.test(String(node.message ?? '')),
+      `${label}: stack-overflow signature in the error chain: ${node.message}`)
+    for (const primitive of [node.cause, node.details?.cause]) {
+      if (primitive != null && typeof primitive !== 'object') {
+        assert.ok(!STACK_OVERFLOW_RE.test(String(primitive)),
+          `${label}: stack-overflow signature in a primitive error cause: ${primitive}`)
+      }
+    }
+  }
+  return chain
+}
+
+// Pins the walker itself: a RangeError nested under .cause or .details.cause
+// MUST be caught, otherwise the chain assertions below would be vacuous.
+test('error-chain walker detects RangeError wrapped in .cause and .details.cause', () => {
+  const wrappedInCause = new Error('outer')
+  wrappedInCause.cause = new RangeError('Maximum call stack size exceeded')
+  const wrappedInDetails = new Error('outer')
+  wrappedInDetails.details = { cause: new RangeError('Maximum call stack size exceeded') }
+  assert.throws(() => assertNoStackOverflowSignature(wrappedInCause, 'synthetic-cause'), /RangeError/)
+  assert.throws(() => assertNoStackOverflowSignature(wrappedInDetails, 'synthetic-details'), /RangeError/)
+  const clean = new Error('clean outer')
+  clean.cause = new TypeError('clean inner')
+  assertNoStackOverflowSignature(clean, 'clean chain') // must not throw
+})
+
+// Issue #28: single-layer stall recovery.
+// A stalled WebGPU tier must fail via the production stallTimeoutMs timer with
+// the exact stall-detection marker text, emit backend:failed + backend:fallback,
+// and chatWithFallback must hand the caller the FALLBACK backend's result.
+// If stall detection were deleted from backend-selector.js, the overall
+// timeoutMs (1200ms below) would fire instead and the exact-marker assertion
+// would fail — this test cannot pass without the stall path.
+test('chatWithFallback recovers from single-layer stall (webgpu → ollama)', { timeout: 8000 }, async () => {
+  const origSettings = globalThis.localStorage
+  const captured = []
+  const names = ['backend:failed', 'backend:fallback', 'inference:completed', 'inference:failed']
+  const listeners = names.map((name) => [name, (data) => captured.push([name, data])])
+  for (const [name, fn] of listeners) events.on(name, fn)
+
+  // Configure a fake ollama server for the fallback
+  const origFetch = globalThis.fetch
+  globalThis.fetch = async (url, opts) => {
+    if (typeof url === 'string' && url.includes('/api/tags')) {
+      return { ok: true, json: async () => ({ models: [{ name: 'llama3.2' }] }) }
+    }
+    if (typeof url === 'string' && url.includes('/api/chat')) {
+      return { ok: true, json: async () => ({
+        model: 'llama3.2',
+        message: { role: 'assistant', content: 'ollama recovery' },
+        done: true,
+        prompt_eval_count: 10,
+        eval_count: 5,
+      }) }
+    }
+    throw new TypeError(`unexpected fetch: ${url}`)
+  }
+
+  // localStorage: ollama available with a model
+  const settings = { ollama: { url: 'http://127.0.0.1:11434', model: 'llama3.2' } }
+  const store = {}
+  globalThis.localStorage = {
+    getItem: (k) => store[k] ?? null,
+    setItem: (k, v) => { store[k] = v },
+    removeItem: (k) => { delete store[k] },
+  }
+  globalThis.localStorage.setItem('jsai-backend-settings-v1', JSON.stringify(settings))
+
+  try {
+    // Hang mode with the interrupt flag initialized so the assertion below is
+    // meaningful (the stall path must actively STOP generation).
+    globalThis.__fakeGen = { mode: 'hang', interrupted: false }
+
+    const result = await backend.chatWithFallback('webgpu', {
+      messages: [{ role: 'user', content: 'hi' }],
+      stallTimeoutMs: 150,
+      timeoutMs: 1200, // overall timeout stays well above the 150ms stall timer
+    })
+
+    // The caller receives the FALLBACK backend's result, not the stalled tier's
+    assert.strictEqual(result.content, 'ollama recovery')
+    assert.strictEqual(result._fallbackFrom, 'webgpu')
+
+    const failedEvents = captured.filter(([name]) => name === 'backend:failed')
+    const fallbackEvents = captured.filter(([name]) => name === 'backend:fallback')
+    const completedEvents = captured.filter(([name]) => name === 'inference:completed')
+    const inferenceFailed = captured.filter(([name]) => name === 'inference:failed')
+
+    // Exactly one tier failed (webgpu); ollama recovered the call.
+    assert.strictEqual(failedEvents.length, 1, 'exactly one backend:failed (webgpu only)')
+    assert.strictEqual(failedEvents[0][1].tier, 'webgpu', 'first failure is webgpu tier')
+    // EXACT stall-detection marker: deleting the stall timer from
+    // backend-selector.js makes this 'WebGPU generation timed out after 1200ms'
+    // (the overall-timeout message) and this assertion fails.
+    assert.strictEqual(
+      failedEvents[0][1].error.message,
+      'WebGPU generation stalled after 150ms',
+      'webgpu failure is the stall-detection error, not the overall timeout'
+    )
+    assertNoStackOverflowSignature(failedEvents[0][1].error, 'single-layer webgpu failure')
+    // The stall path actually STOPPED generation rather than abandoning it.
+    assert.strictEqual(globalThis.__fakeGen.interrupted, true, 'stalled generation was interrupted')
+
+    // Exactly one fallback hop: webgpu → ollama.
+    assert.strictEqual(fallbackEvents.length, 1, 'exactly one backend:fallback hop')
+    assert.strictEqual(fallbackEvents[0][1].fromTier, 'webgpu')
+    assert.strictEqual(fallbackEvents[0][1].toTier, 'ollama')
+
+    // Recovery succeeded: completed fires once, failed never fires.
+    assert.strictEqual(completedEvents.length, 1, 'inference:completed fires once after recovery')
+    assert.strictEqual(inferenceFailed.length, 0, 'inference:failed does not fire when a tier recovers')
+  } finally {
+    for (const [name, fn] of listeners) events.off(name, fn)
+    globalThis.__fakeGen = { mode: 'normal' }
+    globalThis.fetch = origFetch
+    globalThis.localStorage = origSettings
+  }
+})
+
+// Issue #28: multi-layer stalling fallback.
+// WebGPU stalls via the production stall timer, then BOTH fallback tiers stall
+// too. The fetch stubs stay PENDING until the PRODUCTION AbortController
+// aborts them (short timeoutMs = 800 below), so the real timeout wiring in
+// fetchJson/chatByok is what fails each tier — the stub's own timers never
+// fire. The fallback chain is iterative (sequential try/catch, not recursive),
+// so this must complete without any stack-overflow signature anywhere in the
+// error chains. If stall detection were deleted from backend-selector.js, the
+// webgpu tier would fail with the overall-timeout message instead and the
+// exact-marker assertion below would fail.
+test('chatWithFallback handles multi-layer stalling without stack overflow', { timeout: 15000 }, async () => {
+  const origSettings = globalThis.localStorage
+  const captured = []
+  const names = ['backend:failed', 'backend:fallback', 'inference:completed', 'inference:failed']
+  const listeners = names.map((name) => [name, (data) => captured.push([name, data])])
+  for (const [name, fn] of listeners) events.on(name, fn)
+
+  // Fake fetch: ollama detection succeeds; ollama chat and BYOK stay pending
+  // until production code aborts them via the AbortSignal it passes.
+  const origFetch = globalThis.fetch
+  let ollamaChatCalls = 0
+  let byokCalls = 0
+  let ollamaChatAborted = false
+  let byokAborted = false
+
+  // AbortSignal-aware stub: resolves nothing on its own. Self-firing timers
+  // are deliberately NOT used — only the production AbortController firing
+  // releases these fetches, so the real timeoutMs/stall logic is exercised.
+  const abortableStall = (signal, onAbort) => new Promise((_, reject) => {
+    const fire = () => {
+      onAbort()
+      const err = new Error('The operation was aborted.')
+      err.name = 'AbortError'
+      reject(err)
+    }
+    if (!signal) {
+      // Production timeout wiring missing — fail loudly instead of hanging.
+      reject(new Error('fetch stub called without an AbortSignal from production code'))
+      return
+    }
+    if (signal.aborted) { fire(); return }
+    signal.addEventListener('abort', fire, { once: true })
+  })
+
+  globalThis.fetch = (url, opts) => {
+    // Ollama detection succeeds
+    if (typeof url === 'string' && url.includes('/api/tags')) {
+      return Promise.resolve({ ok: true, json: async () => ({ models: [{ name: 'llama3.2' }] }) })
+    }
+    // Ollama chat: pending until the production fetchJson timeout aborts it
+    if (typeof url === 'string' && url.includes('/api/chat')) {
+      ollamaChatCalls++
+      return abortableStall(opts && opts.signal, () => { ollamaChatAborted = true })
+    }
+    // BYOK: pending until the production chatByok timeout aborts it
+    if (typeof url === 'string' && url.includes('/chat/completions')) {
+      byokCalls++
+      return abortableStall(opts && opts.signal, () => { byokAborted = true })
+    }
+    throw new TypeError(`unexpected fetch: ${url}`)
+  }
+
+  // localStorage: ollama available, byok configured
+  const settings = {
+    ollama: { url: 'http://127.0.0.1:11434', model: 'llama3.2' },
+    byok: { provider: 'groq', apiKey: '***', model: 'llama-3.1-8b-instant' },
+  }
+  const store = {}
+  globalThis.localStorage = {
+    getItem: (k) => store[k] ?? null,
+    setItem: (k, v) => { store[k] = v },
+    removeItem: (k) => { delete store[k] },
+  }
+  globalThis.localStorage.setItem('jsai-backend-settings-v1', JSON.stringify(settings))
+
+  try {
+    // Hang mode with the interrupt flag initialized so the assertion below is
+    // meaningful (the stall path must actively STOP generation).
+    globalThis.__fakeGen = { mode: 'hang', interrupted: false }
+
+    // chatWithFallback: webgpu stalls → ollama stalls → byok stalls → all fail.
+    // timeoutMs is SHORT (800ms) so the production abort timers actually fire
+    // against the stuck fetches; the chain is iterative, so this must complete
+    // (reject) without any stack-overflow signature.
+    let rejected = null
+    try {
+      await backend.chatWithFallback('webgpu', {
+        messages: [{ role: 'user', content: 'hi' }],
+        stallTimeoutMs: 150,
+        timeoutMs: 800,
+      })
+    } catch (err) {
+      rejected = err
+    }
+
+    assert.ok(rejected instanceof Error, 'chatWithFallback rejects when all tiers fail')
+
+    // Exact cascade order: webgpu → ollama → byok, each failing once.
+    const failedEvents = captured.filter(([name]) => name === 'backend:failed')
+    const failedTiers = failedEvents.map(([, data]) => data.tier)
+    assert.deepEqual(failedTiers, ['webgpu', 'ollama', 'byok'], 'all three tiers fail in cascade order')
+    const [webgpuFailed, ollamaFailed, byokFailed] = failedEvents.map(([, data]) => data)
+
+    // Each tier fails via the PRODUCTION timeout/stall path with the exact
+    // error that path produces — not via the stub's own timers.
+    // Deleting stall detection from backend-selector.js makes the webgpu tier
+    // fail with 'WebGPU generation timed out after 800ms' and THIS fails.
+    assert.strictEqual(
+      webgpuFailed.error.message,
+      'WebGPU generation stalled after 150ms',
+      'webgpu fails via stall detection, not the overall timeout'
+    )
+    assert.strictEqual(
+      ollamaFailed.error.message,
+      'Ollama request timed out after 800ms',
+      'ollama fails via the production fetchJson timeout'
+    )
+    assert.strictEqual(ollamaFailed.error.name, 'OllamaClientError', 'ollama timeout is an OllamaClientError')
+    assert.ok(String(ollamaFailed.error.details?.url || '').endsWith('/api/chat'),
+      'ollama timeout error carries the /api/chat url in details')
+    assert.strictEqual(
+      byokFailed.error.message,
+      'BYOK chat/completions to Groq timed out after 800ms',
+      'byok fails via the production chatByok timeout'
+    )
+
+    // The stubs only reject when production aborts them — these flags prove
+    // the real AbortControllers fired and each backend was attempted once.
+    assert.strictEqual(ollamaChatAborted, true, 'production aborted the stuck ollama fetch')
+    assert.strictEqual(byokAborted, true, 'production aborted the stuck byok fetch')
+    assert.strictEqual(ollamaChatCalls, 1, 'ollama chat attempted exactly once')
+    assert.strictEqual(byokCalls, 1, 'byok attempted exactly once')
+    assert.strictEqual(globalThis.__fakeGen.interrupted, true, 'stalled webgpu generation was interrupted')
+
+    // No stack overflow ANYWHERE in any tier's error chain — recursive .cause
+    // plus .details.cause. A RangeError wrapped inside OllamaClientError
+    // details.cause would pass a top-level-only check unnoticed.
+    for (const [, failure] of failedEvents) {
+      assertNoStackOverflowSignature(failure.error, `backend:failed{${failure.tier}}`)
+    }
+    assertNoStackOverflowSignature(rejected, 'final rejection')
+
+    // The primary (webgpu) error is what rethrows; the last fallback failure
+    // rides along as _fallbackError.
+    assert.strictEqual(rejected, webgpuFailed.error, 'the primary webgpu error rethrows')
+    assert.strictEqual(rejected._fallbackError, byokFailed.error, '_fallbackError is the last fallback failure')
+
+    // No tier recovered: no backend:fallback event, no inference:completed,
+    // and exactly one inference:failed carrying the same primary error object.
+    assert.strictEqual(captured.filter(([name]) => name === 'backend:fallback').length, 0,
+      'no backend:fallback when every tier fails')
+    assert.strictEqual(captured.filter(([name]) => name === 'inference:completed').length, 0,
+      'inference:completed does not fire when all tiers fail')
+    const failedFinal = captured.filter(([name]) => name === 'inference:failed')
+    assert.strictEqual(failedFinal.length, 1, 'exactly one inference:failed at the end')
+    assert.strictEqual(failedFinal[0][1].error, rejected, 'inference:failed carries the primary error object')
+  } finally {
+    for (const [name, fn] of listeners) events.off(name, fn)
+    globalThis.__fakeGen = { mode: 'normal' }
+    globalThis.fetch = origFetch
+    globalThis.localStorage = origSettings
+  }
+})

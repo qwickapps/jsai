@@ -1095,5 +1095,15 @@ try {
 }
 "
 
+echo "Section 12: Issue #28 stall-recovery regression tests (error-chain walker + single/multi-layer stalling)..."
+
+section12_out=$(node --test --test-reporter=tap --test-name-pattern='error-chain walker|single-layer stall|multi-layer stalling' tests/backend-selector.test.js)
+echo "$section12_out"
+if ! printf '%s\n' "$section12_out" | grep -q '^# pass 3$'; then
+  echo "Section 12 FAILED: expected exactly 3 passing tests (the test-name pattern may have stopped matching renamed tests)" >&2
+  printf '%s\n' "$section12_out" | grep '^# ' >&2 || true
+  exit 1
+fi
+
 echo "All sections passed."
 
