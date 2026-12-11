@@ -588,9 +588,71 @@ for (const catEntry of catalog) {
   }
 }
 
+// (f) Unknown-ID validation rejects inherited Object.prototype keys
+const protoKeys = ['toString', 'constructor', '__proto__']
+for (const id of protoKeys) {
+  // compareModels must throw with exact message
+  try {
+    backend.compareModels([id])
+    console.error('FAIL (f): compareModels did not throw for inherited key:', id)
+    process.exit(1)
+  } catch (e) {
+    const expected = 'Unknown model in catalog: ' + id
+    if (!e.message || e.message !== expected) {
+      console.error('FAIL (f): compareModels throw message wrong for', id, 'expected:', expected, 'got:', e.message)
+      process.exit(1)
+    }
+  }
+  // validateModel must throw with the exact expected message (strict equality)
+  try {
+    backend.validateModel(id)
+    console.error('FAIL (f): validateModel did not throw for inherited key:', id)
+    process.exit(1)
+  } catch (e) {
+    const expected = 'Unknown model: ' + id + '. Add it to KNOWN_MODELS or use a known model.'
+    if (!e.message || e.message !== expected) {
+      console.error('FAIL (f): validateModel throw message wrong for', id, 'expected:', expected, 'got:', e.message)
+      process.exit(1)
+    }
+  }
+}
+
+// (g) detectWebgpu rejection when navigator is missing, detectRecommendedModel still resolves
+delete globalThis.navigator
+try {
+  // detectWebgpu must reject when navigator is missing
+  try {
+    await backend.detectWebgpu()
+    console.error('FAIL (g): detectWebgpu did not reject when navigator missing')
+    process.exit(1)
+  } catch (e) {
+    // Expected: reject when navigator.gpu throws outside the inner try
+  }
+  // detectRecommendedModel must still resolve to the recommended registry ID
+  const recCheck = await backend.detectRecommendedModel()
+  const expectedRec = Object.keys(backend.KNOWN_MODELS).find(id => backend.KNOWN_MODELS[id].recommended)
+  if (recCheck !== expectedRec) {
+    console.error('FAIL (g): detectRecommendedModel returned wrong id after navigator deletion:', recCheck, 'expected:', expectedRec)
+    process.exit(1)
+  }
+} finally {
+  // Restore navigator stub for any later checks
+  Object.defineProperty(globalThis, 'navigator', { value: {}, writable: true, configurable: true })
+}
+
 console.log('Section 9 OK')
 process.exit(0)
 "
+
+# Doc/comment guards: prevent regression of defects #3 and #4
+if grep -qi 'frozen registry' backend-selector.js; then
+  echo 'FAIL: frozen-registry claim in backend-selector.js' >&2
+  exit 1
+fi
+if ! grep -q '\[webgpuModel, \.\.\.modelFallbacks\]\.slice(0, maxFallbackAttempts)' docs/model-catalog.md; then
+  echo 'FAIL: catalog doc missing fallback chain formula [webgpuModel, ...modelFallbacks].slice(0, maxFallbackAttempts)' >&2
+  exit 1
+fi
 
 echo "Section 10: Preloading and cache inspection runtime proof..."
 

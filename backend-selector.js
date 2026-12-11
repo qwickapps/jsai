@@ -93,8 +93,10 @@ export function formatOnnxError(err, modelId, dtype) {
   return `Model ${modelId} failed to initialize (${dtype}): ${errStr}`
 }
 
+function getKnownModel(modelId) { return Object.hasOwn(KNOWN_MODELS, modelId) ? KNOWN_MODELS[modelId] : undefined }
+
 export function validateModel(modelId, dtype = 'q4', task = 'text-generation') {
-  const entry = KNOWN_MODELS[modelId]
+  const entry = getKnownModel(modelId)
   if (!entry) throw new Error(`Unknown model: ${modelId}. Add it to KNOWN_MODELS or use a known model.`)
   if (!entry.dtype.includes(dtype)) throw new Error(`Model ${modelId} does not support dtype "${dtype}". Supported: ${entry.dtype.join(', ')}.`)
   if (entry.task !== task) throw new Error(`Model ${modelId} is configured for task "${entry.task}", but requested "${task}".`)
@@ -267,7 +269,7 @@ async function loadWebgpuGenerator(onProgress) {
     // Determine the dtype to use: the first dtype the model supports from its
     // registry entry (q4 for SmolLM2, q8 for distilgpt2, etc.). If the model
     // is unknown, validation will throw and we advance.
-    const entry = KNOWN_MODELS[modelId]
+    const entry = getKnownModel(modelId)
     const dtype = entry ? entry.dtype[0] : 'q4'
     try {
       validateModel(modelId, dtype, 'text-generation')
@@ -706,7 +708,8 @@ export async function chatWithFallback(tier, args = {}, fallbackFn = null) {
 /**
  * Returns the full model catalog as an array with copied dtype arrays.
  * Exactly one entry has recommended===true (the SmolLM2 model).
- * dtype arrays are copied so callers can't mutate the frozen registry.
+ * dtype arrays are copied so mutating a returned entry's dtype cannot alter KNOWN_MODELS.
+ * KNOWN_MODELS is not frozen — it remains a plain mutable object.
  */
 export async function getModelCatalog() {
   const recommendedId = await detectRecommendedModel()
@@ -714,7 +717,7 @@ export async function getModelCatalog() {
     id,
     size: meta.size,
     sizeBytes: meta.sizeBytes,
-    dtype: [...meta.dtype], // copy to prevent mutation of frozen registry
+    dtype: [...meta.dtype], // copy: isolates the registry's dtype array from callers
     task: meta.task,
     speed: meta.speed,
     quality: meta.quality,
@@ -753,7 +756,7 @@ export async function detectRecommendedModel() {
  */
 export function compareModels(modelIds) {
   return modelIds.map(id => {
-    const meta = KNOWN_MODELS[id]
+    const meta = getKnownModel(id)
     if (!meta) throw new Error(`Unknown model in catalog: ${id}`)
     
     // Rough download estimate: sizeBytes / (5MB/s) with 1 decimal precision
