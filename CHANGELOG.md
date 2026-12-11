@@ -20,6 +20,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- ONNX error-code advice for codes 1–4 now matches official ORT meanings (ORT_FAIL, ORT_INVALID_ARGUMENT, ORT_NO_SUCHFILE, ORT_NO_MODEL) instead of incorrect context-failure, OOM, and type-error labels (#47)
+- `formatOnnxError` now correctly maps codes from `Error` inputs (previously `new Error('3')` returned raw text instead of mapped advice) and from labelled short codes such as `"ONNX Runtime error 3"` (#47)
 - WebGPU timeout regression, Private Network Access (PNA) precedence, and fallback settings (#19, #20)
 - Cross-origin path resolution: vendor/model paths now resolve against the host page, not the CDN origin
 

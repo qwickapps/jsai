@@ -8,6 +8,7 @@ set -euo pipefail
 # 4. Fails fast on invalid model (ONNX Runtime error, no hang)
 # 5. Fallback chain tries next model and succeeds
 # 6. ONNX error mapping: raw 337749000 code replaced with human advice in chain-exhausted message
+# 6b. Short ORT code through chat()
 # 7. chatWithFallback fallbackFn: all backends fail -> fallbackFn result returned
 # 8. Streaming via stubs: ollama NDJSON + BYOK SSE through chat() with onToken
 # 9. Model catalog helpers runtime proof: getModelCatalog/detectRecommendedModel/compareModels
@@ -310,6 +311,76 @@ try {
   // Clean up fake state
   globalThis.__fakeGen = { mode: 'normal' }
   console.log('Section 6 OK')
+  process.exit(0)
+}
+"
+
+echo "Section 6b: short ORT code through chat()..."
+
+node --input-type=module -e "
+const repoRoot = new URL('./', import.meta.url).href
+globalThis.window = { location: { href: repoRoot } }
+Object.defineProperty(globalThis, 'navigator', { value: {}, writable: true, configurable: true })
+globalThis.localStorage = (() => {
+  const s = {}
+  return {
+    getItem: (k) => (k in s ? s[k] : null),
+    setItem: (k, v) => { s[k] = String(v) },
+    removeItem: (k) => { delete s[k] },
+  }
+})()
+
+// Set failing model with short ORT error code BEFORE importing
+globalThis.__fakeGen = { mode: 'normal', failingModels: ['onnx-community/SmolLM2-135M-Instruct-ONNX'], failingError: 'ONNX Runtime error 3' }
+
+// Fresh import with cache-busting query string
+const backend = await import('./backend-selector.js?verify-6b')
+backend.configure({ transformersUrl: './tests/fixtures/fake-transformers.mjs' })
+
+// Watchdog to ensure chat rejects within 2000ms
+const watchdog = new Promise((_, reject) => {
+  setTimeout(() => reject(new Error('Watchdog: chat did not reject within 2000ms')), 2000)
+})
+
+try {
+  const chatPromise = backend.chat('webgpu', {
+    messages: [{ role: 'user', content: 'hi' }],
+    timeoutMs: 1000,
+    stallTimeoutMs: 1000
+  })
+  await Promise.race([chatPromise, watchdog])
+  console.error('FAIL: chat did not reject')
+  process.exit(1)
+} catch (err) {
+  const msg = err.message || ''
+  
+  // Assert: contains ORT_NO_SUCHFILE mapped message (proves code 3 mapping wired)
+  if (!msg.includes('ORT_NO_SUCHFILE')) {
+    console.error('FAIL: Expected message to include ORT_NO_SUCHFILE, got:', msg)
+    process.exit(1)
+  }
+  
+  // Assert: contains 'fallback attempt' (proves chain-exhausted wrapper)
+  if (!msg.includes('fallback attempt')) {
+    console.error('FAIL: Expected message to include fallback attempt, got:', msg)
+    process.exit(1)
+  }
+  
+  // Assert: does NOT contain raw 'ONNX Runtime error 3' (proves raw code replaced)
+  if (msg.includes('ONNX Runtime error 3')) {
+    console.error('FAIL: Raw ONNX error message should not appear, got:', msg)
+    process.exit(1)
+  }
+  
+  // Assert: does NOT contain 'Out of memory' (guards against stale advice)
+  if (msg.includes('Out of memory')) {
+    console.error('FAIL: Stale OOM advice should not appear, got:', msg)
+    process.exit(1)
+  }
+  
+  // Clean up fake state
+  globalThis.__fakeGen = { mode: 'normal' }
+  console.log('Section 6b OK')
   process.exit(0)
 }
 "
