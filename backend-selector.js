@@ -53,10 +53,10 @@ export const KNOWN_MODELS = {
 
 export const ONNX_ERROR_CODES = Object.freeze({
   337749000: 'Model too large for WASM heap. Try q4 quantization or a smaller model.',
-  1: 'Generic failure — check model files exist and are not corrupted.',
-  2: 'Context failure — model may be incompatible with this runtime version.',
-  3: 'Out of memory — try a smaller model or q4 quantization.',
-  4: 'Type error — model dtype mismatch with runtime expectations.',
+  1: 'ONNX Runtime failure (ORT_FAIL) — check model files exist and are not corrupted.',
+  2: 'Invalid argument (ORT_INVALID_ARGUMENT) — the runtime rejected an input or option; check the dtype, device and generation options for this model.',
+  3: 'File not found (ORT_NO_SUCHFILE) — a model file is missing; check the model ID/path and that all ONNX files downloaded.',
+  4: 'No model loaded (ORT_NO_MODEL) — the model failed to load; check the model ID and that its ONNX weights are available.',
 })
 
 export function formatOnnxError(err, modelId, dtype) {
@@ -64,16 +64,28 @@ export function formatOnnxError(err, modelId, dtype) {
   if (typeof err === 'number') {
     code = err
   } else {
-    const num = Number(err)
-    if (!isNaN(num)) {
-      code = num
+    // Extract text from Error or other input before parsing.
+    const text = (err instanceof Error) ? err.message : String(err)
+    // Check if the entire text is just a number (possibly with whitespace).
+    if (/^\s*\d+\s*$/.test(text)) {
+      code = Number(text.trim())
     } else {
-      const match = String(err).match(/(\d{6,})/)
-      if (match) code = parseInt(match[1], 10)
+      // Try to find a 6+ digit code anywhere in the text.
+      const match = text.match(/(\d{6,})/)
+      if (match) {
+        code = parseInt(match[1], 10)
+      } else {
+        // Try to find a labelled short code (1-2 digits after error/status/code).
+        const shortMatch = text.match(/\b(?:error|status|code)\s*(?:code)?\s*[:#=]?\s*(\d{1,2})\b/i)
+        if (shortMatch) {
+          code = parseInt(shortMatch[1], 10)
+        }
+      }
     }
   }
 
-  if (code !== null && code in ONNX_ERROR_CODES) {
+  // Use hasOwnProperty to avoid prototype chain lookups.
+  if (code !== null && Object.prototype.hasOwnProperty.call(ONNX_ERROR_CODES, code)) {
     return ONNX_ERROR_CODES[code]
   }
 

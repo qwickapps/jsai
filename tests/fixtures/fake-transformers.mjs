@@ -28,7 +28,7 @@ export async function pipeline(task, model, opts) {
   // tests can switch modes without reloading this module.
   const failingModels = globalThis.__fakeGen && globalThis.__fakeGen.failingModels
   if (failingModels && failingModels.includes(model)) {
-    throw new Error('ONNX Runtime error 337749000: model not compatible')
+    throw new Error((globalThis.__fakeGen && globalThis.__fakeGen.failingError) || 'ONNX Runtime error 337749000: model not compatible')
   }
   // The real pipeline is async; the returned generator is what chatWebgpu awaits.
   return async function generate(messages, genOpts) {

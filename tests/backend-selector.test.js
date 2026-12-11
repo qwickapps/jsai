@@ -382,7 +382,46 @@ test('formatOnnxError handles Error with no code', async () => {
 test('ONNX_ERROR_CODES is frozen/immutable', async () => {
   const b = await freshBackend()
   configureFresh(b)
+  // Assert the export exists and is a real object — catches undefined export
+  assert.equal(typeof b.ONNX_ERROR_CODES, 'object')
+  assert.notEqual(b.ONNX_ERROR_CODES, null)
   assert.ok(Object.isFrozen(b.ONNX_ERROR_CODES), 'expected ONNX_ERROR_CODES to be frozen')
+
+  // Save the existing value before trying mutations
+  const before = b.ONNX_ERROR_CODES[337749000]
+
+  // Assignment to an existing key must throw TypeError (strict mode ESM)
+  assert.throws(
+    () => { b.ONNX_ERROR_CODES[337749000] = 'x' },
+    TypeError
+  )
+
+  // Adding a new key must throw TypeError
+  assert.throws(
+    () => { b.ONNX_ERROR_CODES[42] = 'x' },
+    TypeError
+  )
+
+  // The existing entry is unchanged; the new key was not added
+  assert.equal(b.ONNX_ERROR_CODES[337749000], before)
+  assert.equal(b.ONNX_ERROR_CODES[42], undefined)
+})
+
+test('ONNX_ERROR_CODES uses official ORT meanings for codes 1-4', async () => {
+  const b = await freshBackend()
+  configureFresh(b)
+  assert.equal(b.ONNX_ERROR_CODES[1], 'ONNX Runtime failure (ORT_FAIL) — check model files exist and are not corrupted.')
+  assert.equal(b.ONNX_ERROR_CODES[2], 'Invalid argument (ORT_INVALID_ARGUMENT) — the runtime rejected an input or option; check the dtype, device and generation options for this model.')
+  assert.equal(b.ONNX_ERROR_CODES[3], 'File not found (ORT_NO_SUCHFILE) — a model file is missing; check the model ID/path and that all ONNX files downloaded.')
+  assert.equal(b.ONNX_ERROR_CODES[4], 'No model loaded (ORT_NO_MODEL) — the model failed to load; check the model ID and that its ONNX weights are available.')
+})
+
+test('ONNX_ERROR_CODES has no stale context/OOM/type-error advice', async () => {
+  const b = await freshBackend()
+  configureFresh(b)
+  assert.doesNotMatch(b.ONNX_ERROR_CODES[2], /Context failure|Out of memory|Type error/)
+  assert.doesNotMatch(b.ONNX_ERROR_CODES[3], /Context failure|Out of memory|Type error/)
+  assert.doesNotMatch(b.ONNX_ERROR_CODES[4], /Context failure|Out of memory|Type error/)
 })
 
 // ---------------------------------------------------------------------------
@@ -414,6 +453,56 @@ test('pipeline failure surfaces mapped ONNX error in chain-exhausted message', {
         assert.ok(!err.message.includes('337749000'), 'raw ONNX code should be replaced by mapped message, got: ' + err.message)
         // Model context survives via the tried-models list.
         assert.ok(err.message.includes('SmolLM2'), 'expected SmolLM2 in tried-models list, got: ' + err.message)
+        return true
+      }
+    )
+  } finally {
+    globalThis.__fakeGen = { mode: 'normal' }
+  }
+})
+
+test('formatOnnxError maps codes 1-4 from number, string, Error and labelled Error', async () => {
+  const b = await freshBackend()
+  configureFresh(b)
+  for (let n = 1; n <= 4; n++) {
+    // Number input.
+    assert.equal(b.formatOnnxError(n, 'm', 'q4'), b.ONNX_ERROR_CODES[n])
+    // Numeric string input.
+    assert.equal(b.formatOnnxError(String(n), 'm', 'q4'), b.ONNX_ERROR_CODES[n])
+    // Error input with bare numeric message.
+    assert.equal(b.formatOnnxError(new Error(String(n)), 'm', 'q4'), b.ONNX_ERROR_CODES[n])
+    // Error input with labelled short code.
+    assert.equal(b.formatOnnxError(new Error(`ONNX Runtime error ${n}`), 'm', 'q4'), b.ONNX_ERROR_CODES[n])
+  }
+})
+
+test('formatOnnxError does not map unlabelled short numbers or booleans', async () => {
+  const b = await freshBackend()
+  configureFresh(b)
+  // Bare unlabelled short number inside prose must not map.
+  const result1 = b.formatOnnxError(new Error('tried 3 times'), 'm', 'q4')
+  assert.match(result1, /failed to initialize \(q4\): tried 3 times/, 'expected fallback for prose, got: ' + result1)
+  // Boolean true must not map (old Number(true) would have mapped to code 1).
+  const result2 = b.formatOnnxError(true, 'm', 'q4')
+  assert.match(result2, /failed to initialize/, 'expected fallback for boolean, got: ' + result2)
+})
+
+test('chat surfaces mapped ORT_NO_SUCHFILE advice for Error("ONNX Runtime error 3")', { timeout: 5000 }, async () => {
+  const b = await freshBackend()
+  configureFresh(b)
+  globalThis.__fakeGen = {
+    mode: 'normal',
+    failingModels: ['onnx-community/SmolLM2-135M-Instruct-ONNX'],
+    failingError: 'ONNX Runtime error 3',
+  }
+  try {
+    await assert.rejects(
+      () => b.chat('webgpu', { messages: [{ role: 'user', content: 'hi' }], timeoutMs: 1000, stallTimeoutMs: 1000 }),
+      (err) => {
+        // The mapped ORT_NO_SUCHFILE advice must appear at the end.
+        assert.ok(err.message.endsWith(b.ONNX_ERROR_CODES[3]), 'expected mapped advice at end, got: ' + err.message)
+        // The raw error message must NOT leak through.
+        assert.ok(!err.message.includes('ONNX Runtime error 3'), 'raw error leaked, got: ' + err.message)
         return true
       }
     )

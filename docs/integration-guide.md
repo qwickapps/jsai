@@ -143,7 +143,7 @@ try {
 }
 ```
 
-`formatOnnxError` accepts the error, a numeric ONNX code, or a string containing one; unrecognized codes fall back to a `Model <id> failed to initialize (<dtype>): <message>` string. `validateModel(modelId, dtype = 'q4', task = 'text-generation')` fails fast on typos/unsupported configurations before any pipeline call.
+`formatOnnxError` accepts the error, a numeric ONNX code, a numeric string, an `Error` whose message is a bare code (e.g. `new Error('3')`), or a string containing a labelled short code (e.g. `"ONNX Runtime error 3"`); unrecognized codes fall back to a `Model <id> failed to initialize (<dtype>): <message>` string. `validateModel(modelId, dtype = 'q4', task = 'text-generation')` fails fast on typos/unsupported configurations before any pipeline call.
 
 ## Bonsai-Specific Notes
 
