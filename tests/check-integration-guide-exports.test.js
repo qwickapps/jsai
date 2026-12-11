@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { readFileSync, writeFileSync, rmSync, existsSync } from 'node:fs'
+import { readFileSync, existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -25,30 +25,27 @@ test('integration guide export check passes', () => {
 })
 
 test('export check fails on a bogus export name (negative control)', () => {
-  // The script resolves '../backend-selector.js' via import.meta.url, so the
-  // temp copy must live in scripts/ itself for that relative resolution to work.
-  const tmpScriptPath = join(repoRoot, 'scripts', `.check-integration-guide-exports.tmp-${process.pid}.mjs`)
-  try {
-    const source = readFileSync(scriptPath, 'utf8')
-    const marker = "  'clearModelCache',"
-    assert.ok(source.includes(marker), 'expected clearModelCache entry in backend-selector exports array')
-    const tampered = source.replace(marker, "  'clearModelCache',\n  'isLocalhost',")
-    assert.notEqual(tampered, source, 'injection of bogus name did not change the script')
-    writeFileSync(tmpScriptPath, tampered)
+  // Run the tampered source directly via `node --input-type=module -e` with
+  // cwd=scripts/ instead of writing a temp file, so the test never writes into
+  // the repo (read-only checkouts work). Resolution is identical: for eval'd
+  // modules Node sets import.meta.url to <cwd>/[eval1], so the script's
+  // '../backend-selector.js' resolves to the same repo-root file it would for
+  // a real file living in scripts/.
+  const source = readFileSync(scriptPath, 'utf8')
+  const marker = "  'clearModelCache',"
+  assert.ok(source.includes(marker), 'expected clearModelCache entry in backend-selector exports array')
+  const tampered = source.replace(marker, "  'clearModelCache',\n  'isLocalhost',")
+  assert.notEqual(tampered, source, 'injection of bogus name did not change the script')
 
-    const tmpScriptName = `.check-integration-guide-exports.tmp-${process.pid}.mjs`
-    const result = spawnSync(process.execPath, [`scripts/${tmpScriptName}`], {
-      cwd: repoRoot,
-      encoding: 'utf8',
-    })
-    assert.equal(result.status, 1, `expected exit 1, got ${result.status}\nstdout: ${result.stdout}`)
-    assert.ok(result.stderr.includes('isLocalhost'),
-      `expected stderr to mention isLocalhost, got: ${result.stderr}`)
-    assert.ok(result.stderr.includes('backend-selector.js'),
-      `expected stderr to mention backend-selector.js, got: ${result.stderr}`)
-  } finally {
-    if (existsSync(tmpScriptPath)) rmSync(tmpScriptPath)
-  }
+  const result = spawnSync(process.execPath, ['--input-type=module', '-e', tampered], {
+    cwd: join(repoRoot, 'scripts'),
+    encoding: 'utf8',
+  })
+  assert.equal(result.status, 1, `expected exit 1, got ${result.status}\nstdout: ${result.stdout}`)
+  assert.ok(result.stderr.includes('isLocalhost'),
+    `expected stderr to mention isLocalhost, got: ${result.stderr}`)
+  assert.ok(result.stderr.includes('backend-selector.js'),
+    `expected stderr to mention backend-selector.js, got: ${result.stderr}`)
 })
 
 test('integration guide structure', () => {
