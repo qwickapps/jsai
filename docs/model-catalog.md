@@ -5,8 +5,30 @@
 The model catalog (`KNOWN_MODELS` in `backend-selector.js`) is the single source of truth for models this library can load and run. It serves three purposes:
 
 1. **Validation** — `validateModel()` fails fast on typos or unsupported dtypes before any pipeline call
-2. **Fallback** — the model chain in `loadWebgpuGenerator()` consults the registry for dtype selection and fallback ordering
+2. **dtype metadata** — `loadWebgpuGenerator()` reads each model's registry entry to choose its dtype (first listed) and to validate it. The registry does NOT set fallback order.
 3. **UI integration** — host apps can call `getModelCatalog()` and `compareModels()` to display model metadata (size, speed, quality) in picker UIs
+
+## Fallback Ordering
+
+The fallback chain is built by `loadWebgpuGenerator()` from the `configure()` settings (`webgpuModel`, `modelFallbacks`, `maxFallbackAttempts`), not by the registry. The ordering is:
+
+```
+[webgpuModel, ...modelFallbacks].slice(0, maxFallbackAttempts)
+```
+
+All three values (`webgpuModel`, `modelFallbacks`, `maxFallbackAttempts`) are set via `configure()`. Adding a new entry to `KNOWN_MODELS` does NOT add it to the fallback attempts — callers must explicitly list it in `modelFallbacks`. `KNOWN_MODELS` is a plain mutable object (it is not frozen): copying each catalog entry's `dtype` array only isolates those returned arrays, it does not make the registry itself immutable.
+
+Example — a two-model fallback chain:
+
+```javascript
+backend.configure({
+  webgpuModel: 'onnx-community/SmolLM2-135M-Instruct-ONNX',
+  modelFallbacks: ['Xenova/distilgpt2'],
+  maxFallbackAttempts: 2,
+})
+```
+
+If the primary model fails (validation error or pipeline-creation error), the chain advances to each entry in `modelFallbacks`, bounded by `maxFallbackAttempts`. If all attempts fail, the last error is thrown with a message listing all tried models.
 
 ## Adding a Model
 

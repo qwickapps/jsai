@@ -73,8 +73,11 @@ transformers.js 3.x bundle in `vendor/`; an older one without
 `backend-selector.js` exposes `KNOWN_MODELS` — a registry of models the library
 knows how to load and run. Each entry maps a model ID to `{ size, dtype, task,
 requiresChatTemplate }`. The registry is used by `validateModel()` to fail fast on
-typos or unsupported configurations before any `pipeline()` call, and by the fallback
-chain in `loadWebgpuGenerator`.
+typos or unsupported configurations before any `pipeline()` call, and by
+`loadWebgpuGenerator()` to read dtype metadata for each model. The registry does
+NOT control fallback order — the fallback chain is built exclusively from
+`configure()` settings (`webgpuModel`, `modelFallbacks`, `maxFallbackAttempts`).
+See [docs/model-catalog.md](docs/model-catalog.md) for the full catalog reference.
 
 ### `validateModel(modelId, dtype='q4', task='text-generation')`
 

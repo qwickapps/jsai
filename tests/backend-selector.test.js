@@ -831,7 +831,7 @@ test('detectRecommendedModel returns SmolLM2 when WebGPU unavailable', async () 
   }
 })
 
-test('detectRecommendedModel falls back safely when detectWebgpu throws', async () => {
+test('detectRecommendedModel returns recommended id when requestAdapter throws (caught inside detectWebgpu)', async () => {
   const b = await freshBackend()
   configureFresh(b)
   // Stub navigator.gpu.requestAdapter to throw
@@ -847,6 +847,21 @@ test('detectRecommendedModel falls back safely when detectWebgpu throws', async 
     assert.ok(Object.keys(b.KNOWN_MODELS).includes(result), 'result is a valid KNOWN_MODELS id')
   } finally {
     globalThis.navigator = origNavigator
+  }
+})
+
+test('detectRecommendedModel resolves when detectWebgpu itself rejects (navigator missing)', async () => {
+  const desc = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
+  try {
+    delete globalThis.navigator
+    // 'gpu' in navigator throws a ReferenceError outside the inner try/catch
+    // at backend-selector.js:148, so detectWebgpu() truly rejects.
+    await assert.rejects(backend.detectWebgpu(), ReferenceError)
+    const rec = await backend.detectRecommendedModel()
+    assert.equal(rec, 'onnx-community/SmolLM2-135M-Instruct-ONNX')
+    assert.equal(rec, Object.keys(backend.KNOWN_MODELS).find(id => backend.KNOWN_MODELS[id].recommended))
+  } finally {
+    if (desc) Object.defineProperty(globalThis, 'navigator', desc)
   }
 })
 
@@ -874,6 +889,24 @@ test('compareModels throws on unknown id', () => {
     /Unknown model in catalog/,
     'throws with expected message'
   )
+})
+
+test('compareModels rejects inherited Object.prototype keys', () => {
+  for (const id of ['toString', 'constructor', '__proto__']) {
+    assert.throws(
+      () => backend.compareModels([id]),
+      { message: `Unknown model in catalog: ${id}` }
+    )
+  }
+})
+
+test('validateModel rejects inherited Object.prototype keys', () => {
+  for (const id of ['toString', 'constructor', '__proto__']) {
+    assert.throws(
+      () => backend.validateModel(id),
+      { message: `Unknown model: ${id}. Add it to KNOWN_MODELS or use a known model.` }
+    )
+  }
 })
 
 test('every catalog id passes validateModel', async () => {
