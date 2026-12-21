@@ -153,6 +153,44 @@ if (result !== true) {
 console.log('Section 3 OK')
 process.exit(0)
 "
+# grep guards: fail if bad patterns exist in docs or source (outside node -e to avoid shell escaping issues)
+if grep -n "progress\.data" docs/preloading.md 2>/dev/null; then
+  echo "FAIL grep: docs/preloading.md contains 'progress.data'"
+  exit 1
+fi
+if grep -n "data: { status" docs/preloading.md 2>/dev/null; then
+  echo "FAIL grep: docs/preloading.md contains 'data: { status'"
+  exit 1
+fi
+if grep -n "Model ready immediately" docs/preloading.md 2>/dev/null; then
+  echo "FAIL grep: docs/preloading.md contains 'Model ready immediately'"
+  exit 1
+fi
+if grep -n "NOT visible" docs/preloading.md 2>/dev/null; then
+  echo "FAIL grep: docs/preloading.md contains 'NOT visible'"
+  exit 1
+fi
+if grep -n "progress\.data" backend-selector.js 2>/dev/null; then
+  echo "FAIL grep: backend-selector.js contains 'progress.data'"
+  exit 1
+fi
+if grep -n "data: { status" backend-selector.js 2>/dev/null; then
+  echo "FAIL grep: backend-selector.js contains 'data: { status'"
+  exit 1
+fi
+# REVIEW-46 defect 5: docs/integration-guide.md used to contain progress.data
+# in its progress-handler example; guard it too so the nested shape cannot
+# come back there unnoticed.
+if grep -n "progress\.data" docs/integration-guide.md 2>/dev/null; then
+  echo "FAIL grep: docs/integration-guide.md contains 'progress.data'"
+  exit 1
+fi
+if grep -n "data: { status" docs/integration-guide.md 2>/dev/null; then
+  echo "FAIL grep: docs/integration-guide.md contains 'data: { status'"
+  exit 1
+fi
+echo "grep guards: no banned patterns found ✓"
+
 
 echo "Section 4: fails fast on invalid model..."
 
@@ -738,34 +776,96 @@ const backend = await import('./backend-selector.js?verify-10')
   }
 }
 
-// (e) clearModelCache selective: removes only matching keys
+// (e) clearModelCache selective: removes only matching keys, store.size === 1 after
 {
-  const keys = [
-    { url: 'https://huggingface.co/onnx-community/SmolLM2-135M-Instruct-ONNX/resolve/main/model.onnx' },
-    { url: 'https://huggingface.co/Xenova/distilgpt2/resolve/main/model.onnx' }
-  ]
+  globalThis.__testStore = new Map([
+    ['https://huggingface.co/onnx-community/SmolLM2-135M-Instruct-ONNX/resolve/main/model.onnx', {}],
+    ['https://huggingface.co/onnx-community/SmolLM2-135M-Instruct-ONNX/resolve/main/config.json', {}],
+    ['https://huggingface.co/Xenova/distilgpt2/resolve/main/model.onnx', {}]
+  ])
   globalThis.caches = { open: async () => ({
-    keys: async () => keys,
-    delete: async (key) => { const i = keys.indexOf(key); if (i >= 0) { keys.splice(i, 1); return true } return false }
+    keys: async () => [...globalThis.__testStore.keys()].map(url => ({ url })),
+    match: async (req) => {
+      for (const [key] of globalThis.__testStore) { if (key.includes(req.url)) return { url: key } }
+      return undefined
+    },
+    delete: async (req) => globalThis.__testStore.delete(req.url)
   }) }
   const deleted = await backend.clearModelCache('onnx-community/SmolLM2-135M-Instruct-ONNX')
-  if (deleted !== 1) {
-    console.error('FAIL (e): expected 1 deleted, got:', deleted)
+  if (deleted !== 2) {
+    console.error('FAIL (e): expected 2 deleted, got:', deleted)
     process.exit(1)
   }
-  if (keys.length !== 1 || !keys[0].url.includes('distilgpt2')) {
-    console.error('FAIL (e): expected 1 distilgpt2 key remaining, got:', JSON.stringify(keys))
+  if (globalThis.__testStore.size !== 1) {
+    console.error('FAIL (e): expected store.size 1 after selective clear, got:', globalThis.__testStore.size)
+    process.exit(1)
+  }
+  if (![...globalThis.__testStore.keys()][0].includes('distilgpt2')) {
+    console.error('FAIL (e): expected distilgpt2 key remaining, got:', JSON.stringify([...globalThis.__testStore.keys()]))
     process.exit(1)
   }
 }
 
-// (f) clearModelCache all: deletes remaining key
+// (f) clearModelCache all: deletes remaining key, store.size === 0 after
 {
   const deleted = await backend.clearModelCache()
   if (deleted !== 1) {
     console.error('FAIL (f): expected 1 deleted, got:', deleted)
     process.exit(1)
   }
+  if (globalThis.__testStore.size !== 0) {
+    console.error('FAIL (f): expected store.size 0 after clear-all, got:', globalThis.__testStore.size)
+    process.exit(1)
+  }
+  delete globalThis.__testStore
+}
+
+// (f2) clearModelCache(null): clears all 3 entries, store.size === 0 after
+{
+  globalThis.__testStore = new Map([
+    ['https://huggingface.co/onnx-community/SmolLM2-135M-Instruct-ONNX/resolve/main/model.onnx', {}],
+    ['https://huggingface.co/onnx-community/SmolLM2-135M-Instruct-ONNX/resolve/main/config.json', {}],
+    ['https://huggingface.co/Xenova/distilgpt2/resolve/main/model.onnx', {}]
+  ])
+  globalThis.caches = { open: async () => ({
+    keys: async () => [...globalThis.__testStore.keys()].map(url => ({ url })),
+    delete: async (req) => globalThis.__testStore.delete(req.url)
+  }) }
+  const n = await backend.clearModelCache(null)
+  if (n !== 3) {
+    console.error('FAIL (f2): expected 3 deleted, got:', n)
+    process.exit(1)
+  }
+  if (globalThis.__testStore.size !== 0) {
+    console.error('FAIL (f2): expected store.size 0 after clear-all with null, got:', globalThis.__testStore.size)
+    process.exit(1)
+  }
+  delete globalThis.caches
+  delete globalThis.__testStore
+}
+
+// (f3) cache.delete returns false: count is 0, store unchanged
+{
+  globalThis.__testStore = new Map([
+    ['https://huggingface.co/onnx-community/SmolLM2-135M-Instruct-ONNX/resolve/main/model.onnx', {}],
+    ['https://huggingface.co/onnx-community/SmolLM2-135M-Instruct-ONNX/resolve/main/config.json', {}],
+    ['https://huggingface.co/Xenova/distilgpt2/resolve/main/model.onnx', {}]
+  ])
+  globalThis.caches = { open: async () => ({
+    keys: async () => [...globalThis.__testStore.keys()].map(url => ({ url })),
+    delete: async () => false
+  }) }
+  const n = await backend.clearModelCache('onnx-community/SmolLM2-135M-Instruct-ONNX')
+  if (n !== 0) {
+    console.error('FAIL (f3): expected 0 deleted when delete returns false, got:', n)
+    process.exit(1)
+  }
+  if (globalThis.__testStore.size !== 3) {
+    console.error('FAIL (f3): expected store.size 3 (unchanged) when delete returns false, got:', globalThis.__testStore.size)
+    process.exit(1)
+  }
+  delete globalThis.caches
+  delete globalThis.__testStore
 }
 
 // (g) clearModelCache graceful: no caches -> 0, no throw
@@ -776,6 +876,93 @@ const backend = await import('./backend-selector.js?verify-10')
     console.error('FAIL (g): expected 0 without caches, got:', deleted)
     process.exit(1)
   }
+}
+
+// (h) clearModelCache('') rejects with TypeError, store unchanged
+{
+  globalThis.__testStore2 = new Map([
+    ['https://huggingface.co/onnx-community/SmolLM2-135M-Instruct-ONNX/resolve/main/model.onnx', {}],
+    ['https://huggingface.co/Xenova/distilgpt2/resolve/main/model.onnx', {}]
+  ])
+  globalThis.caches = { open: async () => ({
+    keys: async () => [...globalThis.__testStore2.keys()].map(url => ({ url })),
+    delete: async (req) => globalThis.__testStore2.delete(req.url)
+  }) }
+  let threw = false
+  try {
+    await backend.clearModelCache('')
+  } catch (err) {
+    if (err instanceof TypeError) threw = true
+  }
+  if (!threw) {
+    console.error('FAIL (h): expected clearModelCache("") to throw TypeError')
+    process.exit(1)
+  }
+  if (globalThis.__testStore2.size !== 2) {
+    console.error('FAIL (h): expected store unchanged after clearModelCache(""), got size:', globalThis.__testStore2.size)
+    process.exit(1)
+  }
+  delete globalThis.caches
+  delete globalThis.__testStore2
+}
+
+// (i) Default-path preload + chat reuses pipeline (calls.length === 1)
+{
+  globalThis.__fakeGen = { mode: 'normal', calls: [], disposed: [] }
+  backend.configure({
+    transformersUrl: './tests/fixtures/fake-transformers.mjs',
+    modelPath: './custom-models/'
+  })
+  const fixture = await import('./tests/fixtures/fake-transformers.mjs')
+  delete fixture.env.allowRemoteModels
+  delete fixture.env.allowLocalModels
+  delete fixture.env.localModelPath
+
+  const preloadResult = await backend.preloadModel('onnx-community/SmolLM2-135M-Instruct-ONNX', {
+    dtype: 'q4',
+    device: 'webgpu'
+  })
+  if (preloadResult !== true) {
+    console.error('FAIL (i): expected preloadModel to return true, got:', preloadResult)
+    process.exit(1)
+  }
+  if (!globalThis.__fakeGen.calls || globalThis.__fakeGen.calls.length !== 1) {
+    console.error('FAIL (i): expected 1 pipeline call after preload, got:', globalThis.__fakeGen.calls?.length)
+    process.exit(1)
+  }
+  const recordedEnv = globalThis.__fakeGen.calls[0].env
+  if (!recordedEnv || recordedEnv.allowRemoteModels !== false) {
+    console.error('FAIL (i): expected allowRemoteModels=false, got:', recordedEnv?.allowRemoteModels)
+    process.exit(1)
+  }
+  if (!recordedEnv || recordedEnv.allowLocalModels !== true) {
+    console.error('FAIL (i): expected allowLocalModels=true, got:', recordedEnv?.allowLocalModels)
+    process.exit(1)
+  }
+  if (!recordedEnv || !recordedEnv.localModelPath || !recordedEnv.localModelPath.endsWith('/custom-models/')) {
+    console.error('FAIL (i): expected localModelPath ending with /custom-models/, got:', recordedEnv?.localModelPath)
+    process.exit(1)
+  }
+
+  const chatResult = await backend.chat('webgpu', {
+    messages: [{ role: 'user', content: 'hi' }],
+    timeoutMs: 1000,
+    stallTimeoutMs: 1000
+  })
+  if (!chatResult || !chatResult.content || !chatResult.content.includes('hello world')) {
+    console.error('FAIL (i): expected chat reply with hello world, got:', JSON.stringify(chatResult))
+    process.exit(1)
+  }
+  if (globalThis.__fakeGen.calls.length !== 1) {
+    console.error('FAIL (i): expected calls.length still 1 after chat reuse, got:', globalThis.__fakeGen.calls.length)
+    process.exit(1)
+  }
+  // PLAN-46 defect 4: the pipeline chat adopted must not have been disposed.
+  if (globalThis.__fakeGen.disposed.length !== 0) {
+    console.error('FAIL (i): reused pipeline was disposed')
+    process.exit(1)
+  }
+  globalThis.__fakeGen = { mode: 'normal' }
 }
 
 console.log('Section 10 OK')

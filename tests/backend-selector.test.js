@@ -1031,7 +1031,8 @@ test('clearModelCache selective — deletes only matching keys, returns count', 
         keys: async () => [...fakeKeys],
         delete: async (key) => {
           const idx = fakeKeys.findIndex(k => k.url === key.url)
-          if (idx !== -1) fakeKeys.splice(idx, 1)
+          if (idx !== -1) { fakeKeys.splice(idx, 1); return true }
+          return false
         },
       }),
     }
@@ -1059,7 +1060,8 @@ test('clearModelCache all when null — deletes all keys, returns total count', 
         keys: async () => [...fakeKeys],
         delete: async (key) => {
           const idx = fakeKeys.findIndex(k => k.url === key.url)
-          if (idx !== -1) fakeKeys.splice(idx, 1)
+          if (idx !== -1) { fakeKeys.splice(idx, 1); return true }
+          return false
         },
       }),
     }
@@ -1085,9 +1087,504 @@ test('clearModelCache graceful with no caches — returns 0, does not throw', as
   }
 })
 
+// PLAN-46 UNIT 1: Defects 5 and 6 — input validation and honest deletion counting.
+
+test('clearModelCache("") rejects with TypeError and preserves every cache entry', async () => {
+  const b = await freshBackend()
+  configureFresh(b)
+  const origCaches = globalThis.caches
+  const fakeKeys = [
+    { url: 'https://example.com/onnx-community/SmolLM2-135M-Instruct-ONNX/model.onnx' },
+    { url: 'https://example.com/Xenova/distilgpt2/model.onnx' },
+  ]
+  let openCalls = 0
+  try {
+    globalThis.caches = {
+      open: async () => {
+        openCalls++
+        return {
+          keys: async () => [...fakeKeys],
+          delete: async (key) => {
+            const idx = fakeKeys.findIndex(k => k.url === key.url)
+            if (idx !== -1) { fakeKeys.splice(idx, 1); return true }
+            return false
+          },
+        }
+      },
+    }
+    await assert.rejects(
+      () => b.clearModelCache(''),
+      (err) => {
+        assert.ok(err instanceof TypeError, 'must be TypeError')
+        assert.match(err.message, /clearModelCache/)
+        return true
+      }
+    )
+    assert.equal(openCalls, 0, 'caches.open must not be called for empty string')
+    assert.equal(fakeKeys.length, 2, 'both entries must remain')
+  } finally {
+    if (origCaches) globalThis.caches = origCaches
+    else delete globalThis.caches
+  }
+})
+
+test('clearModelCache(42) rejects with TypeError', async () => {
+  const b = await freshBackend()
+  configureFresh(b)
+  const origCaches = globalThis.caches
+  try {
+    globalThis.caches = {
+      open: async () => ({
+        keys: async () => [{ url: 'https://example.com/any/model.onnx' }],
+        delete: async () => true,
+      }),
+    }
+    await assert.rejects(
+      () => b.clearModelCache(42),
+      (err) => {
+        assert.ok(err instanceof TypeError, 'must be TypeError')
+        assert.match(err.message, /clearModelCache/)
+        return true
+      }
+    )
+  } finally {
+    if (origCaches) globalThis.caches = origCaches
+    else delete globalThis.caches
+  }
+})
+
+test('clearModelCache(undefined) rejects with TypeError and preserves every cache entry', async () => {
+  // REVIEW-46 defect 1: a default parameter turned an explicit undefined into
+  // null (clear-everything). Only a truly absent argument may clear all.
+  const b = await freshBackend()
+  configureFresh(b)
+  const origCaches = globalThis.caches
+  const fakeKeys = [
+    { url: 'https://example.com/onnx-community/SmolLM2-135M-Instruct-ONNX/model.onnx' },
+    { url: 'https://example.com/Xenova/distilgpt2/model.onnx' },
+  ]
+  let openCalls = 0
+  try {
+    globalThis.caches = {
+      open: async () => {
+        openCalls++
+        return {
+          keys: async () => [...fakeKeys],
+          delete: async (key) => {
+            const idx = fakeKeys.findIndex(k => k.url === key.url)
+            if (idx !== -1) { fakeKeys.splice(idx, 1); return true }
+            return false
+          },
+        }
+      },
+    }
+    await assert.rejects(
+      () => b.clearModelCache(undefined),
+      (err) => {
+        assert.ok(err instanceof TypeError, 'must be TypeError')
+        assert.match(err.message, /clearModelCache/)
+        return true
+      }
+    )
+    assert.equal(openCalls, 0, 'caches.open must not be called for explicit undefined')
+    assert.equal(fakeKeys.length, 2, 'both entries must remain')
+  } finally {
+    if (origCaches) globalThis.caches = origCaches
+    else delete globalThis.caches
+  }
+})
+
+test('clearModelCache returns 0 when cache.delete always resolves false', async () => {
+  const b = await freshBackend()
+  configureFresh(b)
+  const origCaches = globalThis.caches
+  try {
+    globalThis.caches = {
+      open: async () => ({
+        keys: async () => [
+          { url: 'https://example.com/onnx-community/SmolLM2-135M-Instruct-ONNX/model.onnx' },
+        ],
+        delete: async () => false,
+      }),
+    }
+    const result = await b.clearModelCache('onnx-community/SmolLM2-135M-Instruct-ONNX')
+    assert.equal(result, 0, 'returns 0 when delete reports no real deletion')
+  } finally {
+    if (origCaches) globalThis.caches = origCaches
+    else delete globalThis.caches
+  }
+})
+
 
 // ---------------------------------------------------------------------------
-// UNITS 2+3 (PLAN-8): events instrumentation — tier:selected, inference
+// PLAN-46 UNIT 2: Default-loader tests for preloadModel. These exercise the
+// dynamic-import branch through the configured fixture, verifying environment
+// settings, actual pipeline invocation, progress delivery, failure propagation,
+// and subsequent chat reuse. Each test uses freshBackend()+configureFresh(),
+// resets globalThis.__fakeGen and clears the fixture's env keys first, then
+// restores both in finally.
+// ---------------------------------------------------------------------------
+
+// Import the fixture module to get access to its shared env object for reset.
+const fixtureModule = await import('../tests/fixtures/fake-transformers.mjs')
+const fixtureEnv = fixtureModule.env
+
+function resetFixtureEnv() {
+  delete fixtureEnv.allowRemoteModels
+  delete fixtureEnv.allowLocalModels
+  delete fixtureEnv.localModelPath
+}
+
+function resetFakeGen() {
+  globalThis.__fakeGen = { mode: 'normal', calls: [], disposed: [] }
+}
+
+test('UNIT 2: configured path — preloadModel sets env for local-only loading with nondefault modelPath', async () => {
+  resetFixtureEnv()
+  resetFakeGen()
+  const origCaches = globalThis.caches
+  try {
+    const b = await freshBackend()
+    configureFresh(b)
+    b.configure({ modelPath: './custom-models/' })
+
+    // Fake cache holding only a SmolLM2 config.json key
+    globalThis.caches = {
+      open: async () => ({
+        keys: async () => [
+          { url: 'https://example.com/onnx-community/SmolLM2-135M-Instruct-ONNX/config.json' }
+        ],
+      }),
+    }
+
+    // isModelCached should be true
+    const cached = await b.isModelCached('onnx-community/SmolLM2-135M-Instruct-ONNX')
+    assert.equal(cached, true, 'isModelCached returns true with config.json in cache')
+
+    // preloadModel without loadPipeline — uses default loader
+    await b.preloadModel('onnx-community/SmolLM2-135M-Instruct-ONNX', { dtype: 'q4', device: 'webgpu' })
+
+    // Verify calls.length is 1
+    assert.equal(globalThis.__fakeGen.calls.length, 1, 'pipeline called exactly once')
+
+    // Verify the recorded env snapshot
+    const call = globalThis.__fakeGen.calls[0]
+    assert.equal(call.env.allowRemoteModels, false, 'allowRemoteModels is false')
+    assert.equal(call.env.allowLocalModels, true, 'allowLocalModels is true')
+    const expectedLocalPath = new URL('./custom-models/', repoRoot).href
+    assert.equal(call.env.localModelPath, expectedLocalPath, 'localModelPath matches configured modelPath')
+  } finally {
+    resetFixtureEnv()
+    delete globalThis.__fakeGen
+    if (origCaches) globalThis.caches = origCaches
+    else delete globalThis.caches
+  }
+})
+
+test('UNIT 2: preload then chat — chat reuses preloaded pipeline, calls.length stays 1', async () => {
+  resetFixtureEnv()
+  resetFakeGen()
+  try {
+    const b = await freshBackend()
+    configureFresh(b)
+
+    // Preload SmolLM2
+    await b.preloadModel('onnx-community/SmolLM2-135M-Instruct-ONNX', { dtype: 'q4', device: 'webgpu' })
+    assert.equal(globalThis.__fakeGen.calls.length, 1, 'preload builds pipeline once')
+
+    // Chat with webgpu — should reuse the preloaded pipeline
+    const result = await b.chat('webgpu', {
+      messages: [{ role: 'user', content: 'hi' }],
+      timeoutMs: 1000,
+      stallTimeoutMs: 1000,
+    })
+
+    assert.equal(result.content, 'hello world', 'chat returns expected content')
+    assert.equal(result.device, 'webgpu', 'chat uses webgpu device')
+    // calls.length should still be 1 — chat reused the preloaded pipeline
+    assert.equal(globalThis.__fakeGen.calls.length, 1, 'chat reuses preloaded pipeline, no new pipeline call')
+    assert.equal(globalThis.__fakeGen.disposed.length, 0, 'reused pipeline must not be disposed')
+
+    // PLAN-46 defect 3: the adopted pipeline must stay alive — a second
+    // chat on it still returns the expected reply.
+    const result2 = await b.chat('webgpu', {
+      messages: [{ role: 'user', content: 'hi' }],
+      timeoutMs: 1000,
+      stallTimeoutMs: 1000,
+    })
+    assert.equal(result2.content, 'hello world', 'second chat on the reused pipeline still works')
+  } finally {
+    resetFixtureEnv()
+    delete globalThis.__fakeGen
+  }
+})
+
+test('UNIT 2: repeated preload — calling preload twice with same args leaves calls.length at 1', async () => {
+  resetFixtureEnv()
+  resetFakeGen()
+  try {
+    const b = await freshBackend()
+    configureFresh(b)
+
+    // Preload SmolLM2 twice
+    await b.preloadModel('onnx-community/SmolLM2-135M-Instruct-ONNX', { dtype: 'q4', device: 'webgpu' })
+    await b.preloadModel('onnx-community/SmolLM2-135M-Instruct-ONNX', { dtype: 'q4', device: 'webgpu' })
+
+    // calls.length should be 1 — second preload found matching pipeline
+    assert.equal(globalThis.__fakeGen.calls.length, 1, 'repeated preload does not build a second pipeline')
+  } finally {
+    resetFixtureEnv()
+    delete globalThis.__fakeGen
+  }
+})
+
+test('UNIT 2: replacing a preload — preload webgpu then wasm disposes the first pipeline', async () => {
+  resetFixtureEnv()
+  resetFakeGen()
+  try {
+    const b = await freshBackend()
+    configureFresh(b)
+
+    // Preload with webgpu
+    await b.preloadModel('onnx-community/SmolLM2-135M-Instruct-ONNX', { dtype: 'q4', device: 'webgpu' })
+    assert.equal(globalThis.__fakeGen.calls.length, 1, 'first preload builds pipeline')
+
+    // Preload with wasm — should dispose the webgpu pipeline and build a new one
+    await b.preloadModel('onnx-community/SmolLM2-135M-Instruct-ONNX', { dtype: 'q4', device: 'wasm' })
+
+    // disposed should contain the model id from the first preload
+    assert.equal(globalThis.__fakeGen.disposed.length, 1, 'first pipeline disposed')
+    assert.equal(globalThis.__fakeGen.disposed[0], 'onnx-community/SmolLM2-135M-Instruct-ONNX', 'disposed model id matches')
+    // calls.length should be 2 — second preload built a new pipeline
+    assert.equal(globalThis.__fakeGen.calls.length, 2, 'second preload builds a new pipeline')
+  } finally {
+    resetFixtureEnv()
+    delete globalThis.__fakeGen
+  }
+})
+
+test('UNIT 2 defect 5: chat with non-matching preload disposes the abandoned preloaded pipeline', async () => {
+  resetFixtureEnv()
+  resetFakeGen()
+  try {
+    const b = await freshBackend()
+    configureFresh(b)
+
+    // Preload SmolLM2 with dtype q4 on webgpu
+    await b.preloadModel('onnx-community/SmolLM2-135M-Instruct-ONNX', { dtype: 'q4', device: 'webgpu' })
+    assert.equal(globalThis.__fakeGen.calls.length, 1, 'preload builds one pipeline')
+
+    // Point chat at a different modelPath so the preloaded pipeline does not
+    // match (localModelPath differs). Chat must build its own pipeline and
+    // dispose the abandoned preloaded one instead of leaking it.
+    b.configure({ modelPath: './other-models/' })
+
+    const result = await b.chat('webgpu', {
+      messages: [{ role: 'user', content: 'hi' }],
+      timeoutMs: 1000,
+      stallTimeoutMs: 1000,
+    })
+    assert.equal(result.content, 'hello world', 'chat succeeds on the newly built pipeline')
+    assert.equal(globalThis.__fakeGen.calls.length, 2, 'chat builds a second pipeline (no reuse on mismatch)')
+    assert.equal(globalThis.__fakeGen.disposed.length, 1, 'abandoned preloaded pipeline disposed exactly once')
+    assert.equal(globalThis.__fakeGen.disposed[0], 'onnx-community/SmolLM2-135M-Instruct-ONNX', 'disposed model id matches')
+  } finally {
+    resetFixtureEnv()
+    delete globalThis.__fakeGen
+  }
+})
+
+test('REVIEW-46 defect 2(a): preload after chat holds a pipeline disposes the never-adoptable pipeline', async () => {
+  // Case one from the review: chat already holds webgpuGenerator, then
+  // preloadModel is called for a DIFFERENT model. That pipeline can never be
+  // adopted (loadWebgpuGenerator returns early forever), so it must be
+  // disposed instead of kept as an abandoned reference.
+  resetFixtureEnv()
+  resetFakeGen()
+  try {
+    const b = await freshBackend()
+    configureFresh(b)
+    // Chat first: builds and holds the webgpuGenerator.
+    const result = await b.chat('webgpu', {
+      messages: [{ role: 'user', content: 'hi' }],
+      timeoutMs: 1000,
+      stallTimeoutMs: 1000,
+    })
+    assert.equal(result.content, 'hello world', 'chat succeeds')
+    assert.equal(globalThis.__fakeGen.calls.length, 1, 'chat built one pipeline')
+    // Preload a different known model — with chat's pipeline held, this
+    // preload can never be adopted.
+    const ok = await b.preloadModel('Xenova/distilgpt2', { dtype: 'q8', device: 'webgpu' })
+    assert.equal(ok, true, 'preloadModel still reports success')
+    assert.equal(globalThis.__fakeGen.calls.length, 2, 'preload built (then disposed) a second pipeline')
+    assert.deepEqual(globalThis.__fakeGen.disposed, ['Xenova/distilgpt2'], 'never-adoptable pipeline disposed')
+    // Chat's own pipeline is untouched: a second chat call builds nothing new.
+    const again = await b.chat('webgpu', {
+      messages: [{ role: 'user', content: 'hi again' }],
+      timeoutMs: 1000,
+      stallTimeoutMs: 1000,
+    })
+    assert.equal(again.content, 'hello world', 'second chat reuses the held pipeline')
+    assert.equal(globalThis.__fakeGen.calls.length, 2, 'no third pipeline built')
+  } finally {
+    resetFixtureEnv()
+    delete globalThis.__fakeGen
+  }
+})
+
+test('REVIEW-46 defect 2(b)(c): concurrent preload + chat builds the model at most once', async () => {
+  // Case two from the review: preload is still running when chat starts.
+  // Chat must await the in-flight preload and adopt its pipeline (or the
+  // preload's result must be disposed) — never a second silent build.
+  resetFixtureEnv()
+  resetFakeGen()
+  try {
+    const b = await freshBackend()
+    configureFresh(b)
+    // Start the preload WITHOUT awaiting, then immediately chat.
+    const preloadPromise = b.preloadModel('onnx-community/SmolLM2-135M-Instruct-ONNX', { dtype: 'q4', device: 'webgpu' })
+    const chatPromise = b.chat('webgpu', {
+      messages: [{ role: 'user', content: 'hi' }],
+      timeoutMs: 1000,
+      stallTimeoutMs: 1000,
+    })
+    const [chatResult, preloadOk] = await Promise.all([chatPromise, preloadPromise])
+    assert.equal(preloadOk, true, 'preload succeeds')
+    assert.equal(chatResult.content, 'hello world', 'chat succeeds')
+    // The pipeline must be built exactly once: chat adopted the preload's
+    // pipeline, and the single pipeline stays in use by chat (nothing disposed).
+    assert.equal(globalThis.__fakeGen.calls.length, 1, 'preload and chat built the model once')
+    assert.deepEqual(globalThis.__fakeGen.disposed, [], 'the single pipeline is still in use by chat')
+  } finally {
+    resetFixtureEnv()
+    delete globalThis.__fakeGen
+  }
+})
+
+test('REVIEW-46 defect 1(a): two concurrent identical preloadModel calls build one pipeline', async () => {
+  // Two overlapping identical preloadModel calls (e.g. a React StrictMode
+  // effect running twice) both pass the preloaded match check because
+  // preloaded is still null while the first build runs. The second call must
+  // await the first's in-flight promise (pendingPreload/pendingPreloadKey)
+  // instead of racing a second pipeline() call.
+  resetFixtureEnv()
+  resetFakeGen()
+  try {
+    const b = await freshBackend()
+    configureFresh(b)
+    const results = await Promise.all([
+      b.preloadModel('onnx-community/SmolLM2-135M-Instruct-ONNX', { dtype: 'q4', device: 'webgpu' }),
+      b.preloadModel('onnx-community/SmolLM2-135M-Instruct-ONNX', { dtype: 'q4', device: 'webgpu' }),
+    ])
+    assert.deepEqual(results, [true, true], 'both concurrent preloads report success')
+    assert.equal(globalThis.__fakeGen.calls.length, 1, 'the two concurrent preloads built ONE pipeline')
+    assert.deepEqual(globalThis.__fakeGen.disposed, [], 'the single shared pipeline is still in use — nothing disposed')
+  } finally {
+    resetFixtureEnv()
+    delete globalThis.__fakeGen
+  }
+})
+
+test('REVIEW-46 defect 1(b): preloadModel during an in-flight chat build shares the one pipeline', async () => {
+  // chat('webgpu') reaches loadWebgpuGenerator synchronously, so its build is
+  // in flight (pendingChatLoad set, webgpuGeneratorInfo still null) when
+  // preloadModel is called for the same model. Preload must await the
+  // in-flight chat build and re-check webgpuGeneratorInfo, not build a second
+  // pipeline concurrently (double download, double GPU memory).
+  resetFixtureEnv()
+  resetFakeGen()
+  try {
+    const b = await freshBackend()
+    configureFresh(b)
+    // Start the chat WITHOUT awaiting it, then immediately preload the same model.
+    const chatPromise = b.chat('webgpu', {
+      messages: [{ role: 'user', content: 'hi' }],
+      timeoutMs: 1000,
+      stallTimeoutMs: 1000,
+    })
+    const preloadPromise = b.preloadModel('onnx-community/SmolLM2-135M-Instruct-ONNX', { dtype: 'q4', device: 'webgpu' })
+    const [chatResult, preloadOk] = await Promise.all([chatPromise, preloadPromise])
+    assert.equal(chatResult.content, 'hello world', 'chat still succeeds via the shared pipeline')
+    assert.equal(preloadOk, true, 'preload succeeds')
+    assert.equal(globalThis.__fakeGen.calls.length, 1, 'chat and preload built the model ONCE')
+  } finally {
+    resetFixtureEnv()
+    delete globalThis.__fakeGen
+  }
+})
+
+test('UNIT 2: progress events — callback receives 3 flat events, docs handler works', async () => {
+  resetFixtureEnv()
+  resetFakeGen()
+  try {
+    const b = await freshBackend()
+    configureFresh(b)
+
+    const events = []
+    const progressCallback = (p) => events.push(p)
+
+    await b.preloadModel('onnx-community/SmolLM2-135M-Instruct-ONNX', {
+      dtype: 'q4',
+      device: 'webgpu',
+      progress_callback: progressCallback,
+    })
+
+    // Should receive 3 flat events
+    assert.equal(events.length, 3, 'callback receives 3 events')
+    assert.equal(events[0].status, 'initiate', 'first event is initiate')
+    assert.equal(events[0].file, 'config.json', 'initiate event has config.json')
+    assert.equal(events[1].status, 'progress', 'second event is progress')
+    assert.equal(events[1].loaded, 50, 'progress event has loaded=50')
+    assert.equal(events[1].total, 100, 'progress event has total=100')
+    assert.equal(events[2].status, 'done', 'third event is done')
+
+    // The docs handler (flat, guarded) should work
+    const ratios = []
+    const docsHandler = p => {
+      if (p.status === 'progress' && p.total > 0) ratios.push(p.loaded / p.total)
+    }
+    for (const e of events) docsHandler(e)
+    assert.equal(ratios.length, 1, 'docs handler produces one ratio')
+    assert.equal(ratios[0], 0.5, 'ratio is 0.5 (50/100)')
+    // REVIEW-46 defect 3: the old assert.throws block here proved only that
+    // the FIXTURE's events lack a nested `data` field — a property of the
+    // test double, not of production code. The documented-handler check above
+    // and the UNIT 3 'documented flat-event progress handler' test already
+    // prove progress_callback is forwarded; deleted per review.
+  } finally {
+    resetFixtureEnv()
+    delete globalThis.__fakeGen
+  }
+})
+
+test('UNIT 2: failure propagation — preload rejects with fixture error when model is in failingModels', async () => {
+  resetFixtureEnv()
+  globalThis.__fakeGen = {
+    mode: 'normal',
+    calls: [],
+    disposed: [],
+    failingModels: ['onnx-community/SmolLM2-135M-Instruct-ONNX'],
+    failingError: 'ONNX Runtime error 337749000: model not compatible',
+  }
+  try {
+    const b = await freshBackend()
+    configureFresh(b)
+
+    await assert.rejects(
+      () => b.preloadModel('onnx-community/SmolLM2-135M-Instruct-ONNX', { dtype: 'q4', device: 'webgpu' }),
+      /ONNX Runtime error 337749000/,
+      'preloadModel rejects with the fixture error message'
+    )
+    // REVIEW-46 defect 4: the fixture now records pipeline() calls even when
+    // the model is failing, so prove the default loader actually attempted
+    // pipeline creation (the error came from the loader path, not before it).
+    assert.equal(globalThis.__fakeGen.calls.length, 1, 'pipeline() was attempted once')
+    assert.equal(globalThis.__fakeGen.calls[0].model, 'onnx-community/SmolLM2-135M-Instruct-ONNX')
+  } finally {
+    resetFixtureEnv()
+    delete globalThis.__fakeGen
+  }
+})
 // lifecycle (started/completed/failed), backend:fallback, inference:token,
 // and detection events. All tests subscribe to the SINGLETON events emitter
 // (events.js) and unsubscribe in finally; any debugMode touched is reset.
@@ -1894,3 +2391,48 @@ test('chatWithFallback handles multi-layer stalling without stack overflow', { t
     globalThis.localStorage = origSettings
   }
 })
+
+// ---------------------------------------------------------------------------
+// UNIT 3: Documentation progress handler verification (defect 2)
+// ---------------------------------------------------------------------------
+
+test('documented flat-event progress handler works with transformers.js events', async () => {
+  const b = await freshBackend()
+  configureFresh(b)
+  globalThis.__fakeGen = { mode: 'normal', calls: [], disposed: [] }
+
+  // Reset fixture env keys so UNIT 2's importTransformers sets them fresh
+  const fixture = await import('../tests/fixtures/fake-transformers.mjs')
+  delete fixture.env.allowRemoteModels
+  delete fixture.env.allowLocalModels
+  delete fixture.env.localModelPath
+
+  const ratios = []
+  try {
+    // Use the documented handler shape from docs/preloading.md
+    await b.preloadModel('onnx-community/SmolLM2-135M-Instruct-ONNX', {
+      dtype: 'q4',
+      device: 'webgpu',
+      progress_callback: (p) => {
+        // This is the handler documented in docs/preloading.md:
+        if (p.status === 'progress' && p.total > 0) {
+          ratios.push(p.loaded / p.total)
+        }
+      },
+    })
+
+    // The fixture emits flat events: initiate, progress, done
+    // The progress event has loaded=50, total=100 -> ratio 0.5
+    assert.ok(ratios.length >= 1, 'at least one progress ratio recorded')
+    assert.equal(ratios[0], 0.5, 'first ratio is 0.5 (50/100)')
+  } finally {
+    globalThis.__fakeGen = { mode: 'normal' }
+  }
+})
+
+// REVIEW-46 defect 3: deleted the 'nested progress.data handler throws
+// TypeError on flat events' test that lived here. It asserted that a handler
+// reading p.data throws on the FIXTURE's flat events — a property of the test
+// double, not of production code. The 'documented flat-event progress handler
+// works with transformers.js events' test above already proves
+// progress_callback is forwarded and consumed correctly.

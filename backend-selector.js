@@ -115,6 +115,44 @@ export function configure({ namespace, webgpuModel, transformersUrl, modelPath, 
 let webgpuGenerator = null // lazily loaded transformers.js pipeline
 let webgpuModule = null // the vendored transformers.js module namespace — one cached dynamic import, shared with chatWebgpu
 
+// PLAN-46 UNIT 2: shared pipeline state for preload/chat reuse. Both carry
+// the shape { modelId, dtype, device, localModelPath, generator }. A preload
+// "matches" when modelId, dtype and localModelPath are equal.
+let webgpuGeneratorInfo = null // metadata about the current chat pipeline
+let preloaded = null           // a pipeline built by preloadModel, reusable by chat
+
+// REVIEW-46 defect 2: the in-flight default-branch preload promise (or null).
+// loadWebgpuGenerator awaits it so a chat call that races preloadModel can
+// adopt the preload's pipeline instead of racing to build a second one.
+let pendingPreload = null
+// REVIEW-46 defect 1(a): identity (modelId|dtype|device|localModelPath) of the
+// in-flight preload. A second overlapping identical preloadModel call awaits
+// pendingPreload instead of racing a second pipeline build.
+let pendingPreloadKey = null
+
+// REVIEW-46 defect 1(b): the in-flight chat build promise (set by
+// loadWebgpuGenerator). Concurrent chat callers await the SAME promise, and
+// preloadModel awaits it before re-checking webgpuGeneratorInfo — one model,
+// one pipeline, ever.
+let pendingChatLoad = null
+
+// PLAN-46 UNIT 2: import the transformers module and configure its env for
+// local-only model loading. Shared by loadWebgpuGenerator and preloadModel's
+// default branch so both paths see identical settings (defect 1).
+async function importTransformers() {
+  webgpuModule = await import(transformersModuleUrl())
+  const { env } = webgpuModule
+  env.allowRemoteModels = false
+  env.allowLocalModels = true
+  env.localModelPath = new URL(MODEL_PATH, window.location.href).href
+  return webgpuModule
+}
+
+// PLAN-46 UNIT 2: dispose a pipeline, guarding for missing dispose method.
+async function disposePipeline(g) {
+  if (g && typeof g.dispose === 'function') await g.dispose()
+}
+
 // ---- settings (tier choice + BYO key) -------------------------------
 // localStorage only. A BYO key never leaves the browser except to the
 // provider the user chose it for — never logged, never sent to our infra,
@@ -246,14 +284,40 @@ function transformersModuleUrl() {
 
 async function loadWebgpuGenerator(onProgress) {
   if (webgpuGenerator) return webgpuGenerator
-  // Exactly one dynamic import of the vendored bundle; the whole module
-  // namespace is cached so chatWebgpu can reuse InterruptableStoppingCriteria
-  // from it instead of fetching the bundle a second time.
-  const mod = (webgpuModule = await import(transformersModuleUrl()))
-  const { pipeline, env } = mod
-  env.allowRemoteModels = false
-  env.allowLocalModels = true
-  env.localModelPath = new URL(MODEL_PATH, window.location.href).href
+  // REVIEW-46 defect 2: if a default-branch preloadModel is still running,
+  // await it first — its pipeline may be adoptable below, so chat and preload
+  // build the model at most once. A failed preload must not break chat:
+  // swallow the error and fall through to the normal build path.
+  if (pendingPreload) {
+    try { await pendingPreload } catch {}
+    if (webgpuGenerator) return webgpuGenerator
+  }
+  // REVIEW-46 defect 1(b): a chat build is already in flight — concurrent chat
+  // callers must await the SAME promise instead of racing a second pipeline
+  // build (the model would be downloaded and initialized twice: double GPU
+  // memory). The build below runs as one promise stored in pendingChatLoad;
+  // the check-to-assignment window is fully synchronous, so no caller can
+  // slip between them.
+  if (pendingChatLoad) {
+    return await pendingChatLoad
+  }
+  const p = buildWebgpuGenerator(onProgress)
+  pendingChatLoad = p
+  try {
+    return await p
+  } finally {
+    if (pendingChatLoad === p) pendingChatLoad = null
+  }
+}
+
+// REVIEW-46 defect 1(b): the chat build, extracted from loadWebgpuGenerator so
+// its promise can be stored in pendingChatLoad and shared by concurrent
+// callers. Build logic unchanged: shared import + env config, then the
+// bounded fallback chain.
+async function buildWebgpuGenerator(onProgress) {
+  // PLAN-46 UNIT 2: shared import + env config for both preload and chat paths.
+  const mod = await importTransformers()
+  const { pipeline } = mod
 
   // Fallback chain: the configured model first, then any modelFallbacks,
   // bounded by maxFallbackAttempts. For each model: validate, then try
@@ -277,6 +341,21 @@ async function loadWebgpuGenerator(onProgress) {
       errors.push(`validation failed for ${modelId}: ${validationError.message}`)
       continue
     }
+
+    // PLAN-46 UNIT 2: reuse a preloaded pipeline when modelId, dtype and
+    // localModelPath match. Avoids re-building the pipeline; ownership of
+    // the generator moves to webgpuGenerator, so nothing is disposed here.
+    const currentLocalPath = new URL(MODEL_PATH, window.location.href).href
+    if (preloaded && preloaded.modelId === modelId && preloaded.dtype === dtype && preloaded.localModelPath === currentLocalPath) {
+      webgpuGenerator = preloaded.generator
+      webgpuActualDevice = preloaded.device
+      webgpuGeneratorInfo = { modelId, dtype, device: preloaded.device, localModelPath: currentLocalPath, generator: webgpuGenerator }
+      events.emit('model:loading', { modelId, dtype, device: preloaded.device })
+      events.emit('model:loaded', { modelId, dtype, device: preloaded.device, actualDevice: webgpuActualDevice })
+      preloaded = null
+      return webgpuGenerator
+    }
+
     try {
       // UNIT 3 (PLAN-8): announce the pipeline attempt before it starts —
       // 'device' here is the device REQUESTED for this attempt ('webgpu').
@@ -287,6 +366,13 @@ async function loadWebgpuGenerator(onProgress) {
       // observability): a 'webgpu' request that genuinely ran on wasm is a
       // silent failure mode worth surfacing, so both fields travel.
       events.emit('model:loaded', { modelId, dtype, device: 'webgpu', actualDevice: webgpuActualDevice })
+      webgpuGeneratorInfo = { modelId, dtype, device: 'webgpu', localModelPath: currentLocalPath, generator: webgpuGenerator }
+      // PLAN-46 defect 5: a preloaded pipeline that does not match this build
+      // is abandoned — dispose it so its resources are not leaked.
+      if (preloaded && preloaded.generator !== webgpuGenerator) {
+        await disposePipeline(preloaded.generator)
+        preloaded = null
+      }
       return webgpuGenerator
     } catch (webgpuError) {
       errors.push(`webgpu pipeline failed for ${modelId} (dtype ${dtype}): ${formatOnnxError(webgpuError, modelId, dtype)}`)
@@ -296,6 +382,12 @@ async function loadWebgpuGenerator(onProgress) {
         webgpuGenerator = await pipeline('text-generation', modelId, { dtype, device: 'wasm', progress_callback: onProgress })
         webgpuActualDevice = 'wasm'
         events.emit('model:loaded', { modelId, dtype, device: 'wasm', actualDevice: webgpuActualDevice })
+        webgpuGeneratorInfo = { modelId, dtype, device: 'wasm', localModelPath: currentLocalPath, generator: webgpuGenerator }
+        // PLAN-46 defect 5: same abandonment disposal as the webgpu path.
+        if (preloaded && preloaded.generator !== webgpuGenerator) {
+          await disposePipeline(preloaded.generator)
+          preloaded = null
+        }
         return webgpuGenerator
       } catch (wasmError) {
         errors.push(`wasm pipeline failed for ${modelId} (dtype ${dtype}): ${formatOnnxError(wasmError, modelId, dtype)}`)
@@ -779,17 +871,21 @@ const TRANSFORMERS_CACHE_NAME = 'transformers-cache'
 /**
  * Preload a model pipeline without blocking app startup. Validates first, then
  * loads via injectable loadPipeline (test seam) or default transformers.js import.
+ * The default path shares chat's local-only env settings and its loaded pipeline,
+ * so a subsequent chat call reuses the preloaded pipeline instead of rebuilding.
+ * Pipelines are disposed when replaced or abandoned.
  * 
  * NO timeout in v1: pipeline build is not abortable mid-download — a watchdog would
  * only mask progress, as transformers.js does not expose an abort mechanism for the
- * download phase itself. The progress_callback shape is { data: { status: 'progress',
- * loaded: number, total: number } }, passed through to the pipeline builder.
+ * download phase itself. The progress_callback receives flat event objects from
+ * Transformers.js (status: initiate, download, progress, done, ready; loaded, total
+ * and progress appear on 'progress' events).
  * 
  * @param {string} modelId - Model identifier from KNOWN_MODELS
  * @param {Object} opts - Configuration
  * @param {string} [opts.dtype='q4'] - Quantization dtype to use
  * @param {string} [opts.device] - Device preference (defaults to 'webgpu')
- * @param {Function} [opts.progress_callback] - Callback for download progress
+ * @param {Function} [opts.progress_callback] - Flat callback for download progress
  * @param {Function} [opts.loadPipeline] - Injectable test seam (same pattern as fetchImpl)
  * @returns {Promise<boolean>} true on success, throws on validation or load error
  */
@@ -800,24 +896,95 @@ export async function preloadModel(modelId, opts = {}) {
   
   if (loadPipeline) {
     // Test seam: injected loader (same convention as fetchImpl injection)
+    // Stays unchanged — keeps nothing, builds nothing (defect 3 fix).
     await loadPipeline(modelId, { dtype, device: device || 'webgpu', progress_callback })
   } else {
-    // Default loader: dynamic import of transformers.js, same URL as loadWebgpuGenerator
-    const mod = await import(transformersModuleUrl())
-    const { pipeline } = mod
-    await pipeline('text-generation', modelId, { dtype, device: device || 'webgpu', progress_callback })
+    const device_ = device || 'webgpu'
+    const currentLocalPath = new URL(MODEL_PATH, window.location.href).href
+
+    // REVIEW-46 defect 1(b): a chat build is in flight — await it, then the
+    // webgpuGeneratorInfo check below re-runs before any build: chat may have
+    // completed (or adopted) the very model this preload wants. A failed chat
+    // build must not break preload: swallow the error and fall through.
+    if (pendingChatLoad) {
+      try { await pendingChatLoad } catch {}
+    }
+
+    // PLAN-46 UNIT 2: check if we already have a matching pipeline.
+    // "Matches" when modelId, dtype and localModelPath are equal.
+    // If webgpuGeneratorInfo matches (chat already loaded this model), return true.
+    if (webgpuGeneratorInfo && webgpuGeneratorInfo.modelId === modelId &&
+        webgpuGeneratorInfo.dtype === dtype && webgpuGeneratorInfo.localModelPath === currentLocalPath) {
+      return true
+    }
+    // If preloaded matches with the same device, return true without building.
+    if (preloaded && preloaded.modelId === modelId && preloaded.dtype === dtype &&
+        preloaded.localModelPath === currentLocalPath && preloaded.device === device_) {
+      return true
+    }
+
+    // REVIEW-46 defect 1(a): two overlapping identical preloadModel calls (e.g.
+    // a React StrictMode effect running twice) both pass the checks above —
+    // preloaded is still null while the first build runs — and would each call
+    // pipeline(). The second call awaits the first's in-flight promise instead.
+    // The key covers model, dtype, device and local path, so a genuinely
+    // different configuration is NOT deduplicated.
+    const key = modelId + '|' + dtype + '|' + device_ + '|' + currentLocalPath
+    if (pendingPreload && pendingPreloadKey === key) {
+      await pendingPreload
+      return true
+    }
+
+    // REVIEW-46 defect 2(b): the build is wrapped in an inner async function so
+    // a concurrent chat call can await it via pendingPreload and adopt the
+    // pipeline instead of racing to build a second one.
+    async function run() {
+      // Build the pipeline via the shared import (configures env for local-only).
+      const mod = await importTransformers()
+      const { pipeline } = mod
+      const generator = await pipeline('text-generation', modelId, { dtype, device: device_, progress_callback })
+
+      // REVIEW-46 defect 2(a): chat already holds a pipeline — this preload can
+      // never be adopted (loadWebgpuGenerator returns early forever). Dispose
+      // it immediately instead of keeping a reference nothing will ever use.
+      if (webgpuGenerator) {
+        await disposePipeline(generator)
+        return
+      }
+
+      // Dispose the old preloaded pipeline if it exists and is different.
+      if (preloaded && preloaded.generator !== generator) {
+        await disposePipeline(preloaded.generator)
+      }
+
+      // Store the new result in preloaded.
+      preloaded = { modelId, dtype, device: device_, localModelPath: currentLocalPath, generator }
+    }
+    const p = run()
+    pendingPreload = p
+    pendingPreloadKey = key
+    try {
+      await p
+    } finally {
+      if (pendingPreload === p) {
+        pendingPreload = null
+        pendingPreloadKey = null
+      }
+    }
   }
   
   return true
 }
 
 /**
- * Check if a model is cached in Cache Storage. Cache Storage is the only cache
- * jsai can enumerate; transformers.js's internal HTTP cache is NOT visible here
- * (honesty note: the issue sketch implied otherwise — this is a real limitation).
+ * Check if a model is cached in Cache Storage. Transformers.js's browser build
+ * opens and populates the 'transformers-cache' Cache Storage entry itself, so
+ * these helpers inspect and delete its default entries. This does NOT touch the
+ * HTTP cache, filesystem or custom caches, or pipelines already loaded in memory.
  * 
  * @param {string} modelId - Model identifier to check
- * @returns {Promise<boolean>} true if any cache key includes modelId, false otherwise
+ * @returns {Promise<boolean>} true if any cache key includes modelId (a hint, not
+ *   readiness — any matching entry returns true, even a partial cache), false otherwise
  */
 export async function isModelCached(modelId) {
   if (!globalThis.caches) return false // graceful: Node and browsers without Cache Storage
@@ -828,22 +995,29 @@ export async function isModelCached(modelId) {
 
 /**
  * Clear model cache entries. When modelId provided, deletes only keys including it;
- * when null, deletes all. Never throws on missing cache (debug utility).
- * 
- * @param {string|null} modelId - Model to clear, or null for all
+ * when null — or when called with no argument at all — deletes all. An explicit
+ * `undefined`, an empty string or any non-string throws a TypeError: a default
+ * parameter would turn `clearModelCache(maybeUnset)` into a destructive clear-all.
+ * Never throws on missing cache (debug utility).
+ *
+ * @param {string|null} [modelId] - Model to clear, or null/no-argument for all
  * @returns {Promise<number>} Count of deleted keys
  */
-export async function clearModelCache(modelId = null) {
+export async function clearModelCache(...args) {
+  // REVIEW-46 defect 1: only a truly absent argument means "clear everything".
+  // `clearModelCache(undefined)` (e.g. an unset host variable) must throw, not
+  // wipe the whole cache.
+  const modelId = args.length === 0 ? null : args[0]
+  if (modelId !== null && (typeof modelId !== 'string' || modelId === '')) throw new TypeError('clearModelCache: modelId must be a non-empty string or null')
   if (!globalThis.caches) return 0 // debug utility: never throws
   const cache = await caches.open(TRANSFORMERS_CACHE_NAME)
   const keys = await cache.keys()
   
   let deleted = 0
-  const toDelete = modelId ? keys.filter(key => key.url.includes(modelId)) : keys
+  const toDelete = modelId === null ? keys : keys.filter(key => key.url.includes(modelId))
   
   for (const key of toDelete) {
-    await cache.delete(key)
-    deleted++
+    if (await cache.delete(key)) deleted++
   }
   
   return deleted

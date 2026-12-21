@@ -65,31 +65,34 @@ For a truly offline-capable WebGPU experience, cache the model files from `./mod
 
 ## Cache Management
 
-Mirror the pattern documented in `docs/preloading.md`: check, preload with progress, inspect, and clear. All three operate on **Cache Storage** (`transformers-cache`), which is the only cache jsai can enumerate — transformers.js's internal HTTP cache is NOT visible through this API (a real, unfixable-from-jsai's-side limitation).
+Mirror the pattern documented in `docs/preloading.md`: check, preload with progress, inspect, and clear. All three operate on **Cache Storage** (`transformers-cache`), which is the Cache Storage bucket that transformers.js's browser build creates and fills for model assets. These helpers can inspect and delete those entries; they do not touch HTTP caching, filesystem or custom caches, or pipelines already loaded in memory.
 
 ```js
 import { isModelCached, preloadModel, clearModelCache } from './backend-selector.js'
 
-// Check whether the model is already cached — skip the download on repeat visits
-if (await isModelCached('onnx-community/SmolLM2-135M-Instruct-ONNX')) {
-  enableChatInput()
-} else {
-  await preloadModel('onnx-community/SmolLM2-135M-Instruct-ONNX', {
-    dtype: 'q4',
-    device: 'webgpu',
-    progress_callback: (progress) => {
-      // Shape: { data: { status: 'progress', loaded: number, total: number } }
-      const { loaded, total } = progress.data
-      updateProgressBar(loaded / total)
-    },
-  })
-  enableChatInput()
-}
+// isModelCached returns true if ANY cache entry for the model exists
+// (a hint that files may be cached, NOT a readiness guarantee).
+// Always await preloadModel before enabling chat — cached files do not
+// guarantee the pipeline is built and ready.
+const cached = await isModelCached('onnx-community/SmolLM2-135M-Instruct-ONNX')
+await preloadModel('onnx-community/SmolLM2-135M-Instruct-ONNX', {
+  dtype: 'q4',
+  device: 'webgpu',
+  progress_callback: (progress) => {
+    // Flat event object from transformers.js:
+    // status is 'initiate', 'download', 'progress', 'done', or 'ready'
+    // loaded, total, progress appear on 'progress' events
+    if (progress.status === 'progress' && progress.total > 0) {
+      updateProgressBar(progress.loaded / progress.total)
+    }
+  },
+})
+enableChatInput()
 ```
 
 - `preloadModel(modelId, { dtype, device, progress_callback })` — validates first (unknown model/dtype throws before any loader work), then loads the pipeline. No timeout in v1: pipeline build is not abortable mid-download, and a watchdog would only mask progress.
-- `isModelCached(modelId)` — returns `true` only if a cache key containing that model ID exists in `transformers-cache`; returns `false` gracefully where Cache Storage is unavailable (Node).
-- `clearModelCache(modelId?)` — with a `modelId`, deletes only keys that include it; with no argument, deletes all keys. Returns the count of deleted keys; never throws on a missing cache.
+- `isModelCached(modelId)` — returns `true` if any cache key contains that model ID — a hint that files may be cached, not a readiness guarantee; returns `false` gracefully where Cache Storage is unavailable (Node).
+- `clearModelCache(modelId)` — with a non-empty string `modelId`, deletes only keys that include it; with `null` or no argument, deletes all keys; an explicit `undefined`, empty string, or non-string throws `TypeError`; returns the count of keys actually deleted; never throws on a missing cache.
 
 A "Clear model cache" settings button is the natural host-app use:
 
